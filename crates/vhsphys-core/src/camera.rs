@@ -847,8 +847,50 @@ fn held_midpoint(
     h_inf + (h_0 - h_inf) * (-beta * ds).exp()
 }
 
-/// Step 1 (ACT only): integrate elements in `fb_range` to `t_fb` and discharge those above
-/// `q_act` with flyback beam `b_fb`.
+/// The ACT flyback at `t_fb` on one element: integrate it to `t_fb` and discharge what is above
+/// `q_act` with flyback beam `b_fb`. An element with too little charge to be touched is still
+/// integrated to `t_fb`: its held charge is integrated in sub-steps, so taking the time up to its
+/// next event in one piece instead would move its charge.
+#[allow(clippy::too_many_arguments)]
+#[inline]
+fn flyback_element<F>(
+    ch_idx: usize,
+    ch: &TubeChannel,
+    x_pic: usize,
+    k: usize,
+    pad_y: usize,
+    black_shading: Option<(&Shading, f64)>,
+    t_fb: f64,
+    q: &mut f64,
+    t: &mut f64,
+    state: Option<&mut [f64; STATE_LEN]>,
+    photo: &F,
+    field_s: f64,
+    b_fb: f64,
+    q_act: f64,
+) where
+    F: Fn(usize, usize, usize, f64) -> f64 + ?Sized,
+{
+    let q_now = integrate_sub_row(
+        ch_idx,
+        ch,
+        x_pic,
+        k,
+        pad_y,
+        black_shading,
+        t_fb,
+        q,
+        t,
+        state,
+        photo,
+        field_s,
+    );
+    if q_now > q_act {
+        *q = q_act + scan(b_fb, ch.k_nas, q_now - q_act);
+    }
+}
+
+/// Step 1 (ACT only): the flyback at `t_fb` on the elements in `fb_range`.
 #[allow(clippy::too_many_arguments)]
 #[inline]
 fn act_flyback_step<F>(
@@ -870,10 +912,9 @@ fn act_flyback_step<F>(
     F: Fn(usize, usize, usize, f64) -> f64 + ?Sized,
 {
     let has_traps = !traps_col.is_empty();
-    let k_nas = ch.k_nas;
     for k in fb_range {
-        let trap_occ = if has_traps { Some(&mut traps_col[k]) } else { None };
-        let q = integrate_sub_row(
+        let state = if has_traps { Some(&mut traps_col[k]) } else { None };
+        flyback_element(
             ch_idx,
             ch,
             x_pic,
@@ -883,13 +924,12 @@ fn act_flyback_step<F>(
             t_fb,
             &mut q_col[k],
             &mut t_col[k],
-            trap_occ,
+            state,
             photo,
             field_s,
+            b_fb,
+            q_act,
         );
-        if q > q_act {
-            q_col[k] = q_act + scan(b_fb, k_nas, q - q_act);
-        }
     }
 }
 
@@ -1081,11 +1121,52 @@ fn find_captor(
     }
 }
 
+/// Whether a channel's column can be scanned element by element: with the beam on, and without
+/// bending or dynamic beam control, which make one element's beam depend on the others.
+#[inline]
+fn scans_by_element(ch: &TubeChannel, beam_on: bool) -> bool {
+    beam_on && ch.bending <= 0.0 && ch.dbc.is_none()
+}
+
 /// Scan all active rows of one frame for a single column and channel `ch_idx`, updating the
 /// column's stored sub-row charges `q_col`, last-landed times `t_col`, and (when the channel has
 /// traps) trap occupancies `traps_col` in place.
 #[allow(clippy::too_many_arguments)]
 fn scan_column<'a, F, P: PassLookup<'a>>(
+    ch_idx: usize,
+    ch: &TubeChannel,
+    passes: &P,
+    frame: i64,
+    x_pic: usize,
+    pad_y: usize,
+    h_sub_tgt: usize,
+    black_shading: Option<(&Shading, f64)>,
+    q_col: &mut [f64],
+    t_col: &mut [f64],
+    traps_col: &mut [[f64; STATE_LEN]],
+    raw_col: &mut [f64],
+    photo: &F,
+    beam_on: bool,
+) where
+    F: Fn(usize, usize, usize, f64) -> f64 + ?Sized,
+{
+    if scans_by_element(ch, beam_on) {
+        scan_column_by_element(
+            ch_idx, ch, passes, frame, x_pic, pad_y, h_sub_tgt, black_shading, q_col, t_col,
+            traps_col, raw_col, photo,
+        );
+    } else {
+        scan_column_by_pass(
+            ch_idx, ch, passes, frame, x_pic, pad_y, h_sub_tgt, black_shading, q_col, t_col,
+            traps_col, raw_col, photo, beam_on,
+        );
+    }
+}
+
+/// `scan_column` pass by pass in the beam's order, every element of a pass's band at once: the
+/// general path, which bending and dynamic beam control need.
+#[allow(clippy::too_many_arguments)]
+fn scan_column_by_pass<'a, F, P: PassLookup<'a>>(
     ch_idx: usize,
     ch: &TubeChannel,
     passes: &P,
@@ -1221,6 +1302,164 @@ fn scan_column<'a, F, P: PassLookup<'a>>(
                 raw_col[e] = landed_sum / (SUB_ROWS as f64 * frame_s);
             }
         }
+    }
+}
+
+/// One pass of a column as `scan_column_by_element` takes it.
+struct ElementPass<'a> {
+    e: usize,
+    band_start: usize,
+    shares: &'a [f64],
+    t_fb: f64,
+    t_now: f64,
+    landed_at: usize,
+}
+
+/// `scan_column` element by element, where `scans_by_element` allows it. Without bending or
+/// dynamic beam control each pass offers every element of its band a fixed share of the beam and
+/// the ACT flyback acts on each element by itself, so an element's frame is its own list of events
+/// (flybacks, then reads that land a known beam), independent of the other elements. Each element
+/// runs its events in the order the beam makes them, with its state held locally, and each pass's
+/// signal is then summed over its band in the same order as `scan_column_by_pass` sums it, so the
+/// result is the same to the bit.
+#[allow(clippy::too_many_arguments)]
+fn scan_column_by_element<'a, F, P: PassLookup<'a>>(
+    ch_idx: usize,
+    ch: &TubeChannel,
+    passes: &P,
+    frame: i64,
+    x_pic: usize,
+    pad_y: usize,
+    h_sub_tgt: usize,
+    black_shading: Option<(&Shading, f64)>,
+    q_col: &mut [f64],
+    t_col: &mut [f64],
+    traps_col: &mut [[f64; STATE_LEN]],
+    raw_col: &mut [f64],
+    photo: &F,
+) where
+    F: Fn(usize, usize, usize, f64) -> f64 + ?Sized,
+{
+    let frame_s = 1.0 / FRAME_RATE;
+    let field_s = 0.5 * frame_s;
+    let k_nas = ch.k_nas;
+    let b_fb = act_flyback_nas();
+    let q_act = ch.act_level_nas();
+    let beam_frame_nas = ch.beam_na * frame_s;
+    let has_traps = !traps_col.is_empty();
+
+    // the passes in the beam's order, and each element's events among them: an event is a pass
+    // index times two, plus one for a read; a pass's flybacks come before its reads
+    let mut order: Vec<ElementPass> = Vec::with_capacity(SCAN_ROWS);
+    let mut fb_ranges: Vec<std::ops::Range<usize>> = Vec::with_capacity(SCAN_ROWS);
+    let mut n_landed = 0;
+    for field in 0..2 {
+        for e in (field..SCAN_ROWS).step_by(2) {
+            let (band_start, shares, fb_range, s_sample) = passes.pass(e);
+            if shares.is_empty() {
+                raw_col[e] = 0.0;
+                continue;
+            }
+            let r = scan_row(e);
+            let flyback = ch.act && act_flyback_row(r);
+            order.push(ElementPass {
+                e,
+                band_start,
+                shares,
+                t_fb: if flyback { flyback_time_s(frame, r) } else { 0.0 },
+                t_now: read_time_s_f64(frame, r, s_sample),
+                landed_at: n_landed,
+            });
+            fb_ranges.push(if flyback { fb_range } else { 0..0 });
+            n_landed += shares.len();
+        }
+    }
+    let mut starts = vec![0u32; h_sub_tgt + 1];
+    for (p, fb) in order.iter().zip(&fb_ranges) {
+        for k in fb.clone() {
+            starts[k + 1] += 1;
+        }
+        for k in p.band_start..p.band_start + p.shares.len() {
+            starts[k + 1] += 1;
+        }
+    }
+    for k in 0..h_sub_tgt {
+        starts[k + 1] += starts[k];
+    }
+    let mut fill: Vec<u32> = starts[..h_sub_tgt].to_vec();
+    let mut events = vec![0u32; starts[h_sub_tgt] as usize];
+    for (i, (p, fb)) in order.iter().zip(&fb_ranges).enumerate() {
+        for k in fb.clone() {
+            events[fill[k] as usize] = 2 * i as u32;
+            fill[k] += 1;
+        }
+        for k in p.band_start..p.band_start + p.shares.len() {
+            events[fill[k] as usize] = 2 * i as u32 + 1;
+            fill[k] += 1;
+        }
+    }
+
+    let mut landed = vec![0.0; n_landed];
+    for k in 0..h_sub_tgt {
+        let ev = &events[starts[k] as usize..starts[k + 1] as usize];
+        if ev.is_empty() {
+            continue;
+        }
+        let mut q = q_col[k];
+        let mut t = t_col[k];
+        let mut st = if has_traps { traps_col[k] } else { [0.0; STATE_LEN] };
+        for &code in ev {
+            let p = &order[(code >> 1) as usize];
+            if code & 1 == 0 {
+                flyback_element(
+                    ch_idx,
+                    ch,
+                    x_pic,
+                    k,
+                    pad_y,
+                    black_shading,
+                    p.t_fb,
+                    &mut q,
+                    &mut t,
+                    has_traps.then_some(&mut st),
+                    photo,
+                    field_s,
+                    b_fb,
+                    q_act,
+                );
+            } else {
+                let before = integrate_sub_row(
+                    ch_idx,
+                    ch,
+                    x_pic,
+                    k,
+                    pad_y,
+                    black_shading,
+                    p.t_now,
+                    &mut q,
+                    &mut t,
+                    has_traps.then_some(&mut st),
+                    photo,
+                    field_s,
+                );
+                let j = k - p.band_start;
+                let after = scan(beam_frame_nas * p.shares[j], k_nas, before);
+                landed[p.landed_at + j] = before - after;
+                q = after;
+            }
+        }
+        q_col[k] = q;
+        t_col[k] = t;
+        if has_traps {
+            traps_col[k] = st;
+        }
+    }
+    for p in &order {
+        let mut landed_sum = 0.0;
+        for &l in &landed[p.landed_at..p.landed_at + p.shares.len()] {
+            landed_sum += l;
+        }
+        raw_col[p.e] = landed_sum / (SUB_ROWS as f64 * frame_s);
     }
 }
 
@@ -3284,5 +3523,81 @@ mod tests {
         let third = row1_green(cam.process_frame(&flat(0)));
         assert!(first > second && second >= third, "{first} {second} {third}");
         assert!(first > 0.0 && first < 64.0, "{first}");
+    }
+
+    /// Frames a column is scanned by both paths: enough for the held charge and the traps to fill
+    /// and give back.
+    const PATH_FRAMES: i64 = 6;
+    /// Light on the test column, in units of the channel's peak signal current: a dim floor, a ramp
+    /// down the column, and a highlight far over peak white that moves down a band each frame, so
+    /// the ACT flyback, the held charge and the traps all act.
+    const PATH_FLOOR: f64 = 0.2;
+    const PATH_RAMP: f64 = 0.8;
+    const PATH_HIGHLIGHT: f64 = 6.0;
+    /// Picture rows in a highlight band, and one band in this many is lit.
+    const PATH_BAND_ROWS: usize = 24;
+    const PATH_BAND_PERIOD: usize = 5;
+
+    fn same_bits(a: &[f64], b: &[f64]) -> bool {
+        a.len() == b.len() && a.iter().zip(b).all(|(x, y)| x.to_bits() == y.to_bits())
+    }
+
+    #[test]
+    fn a_column_scanned_element_by_element_matches_the_scan_pass_by_pass_to_the_bit() {
+        let tubes = [
+            TubeKind::Plumbicon,
+            TubeKind::PlumbiconBias,
+            TubeKind::PlumbiconAct,
+            TubeKind::Vidicon,
+            TubeKind::Newvicon,
+            TubeKind::Saticon,
+            TubeKind::Chalnicon,
+        ];
+        let x = ACTIVE_W / 2;
+        for tube in tubes {
+            let channels = tube.channels(BEAM_RATIO_DEFAULT).unwrap();
+            for (ch_idx, ch) in channels.iter().enumerate() {
+                assert!(scans_by_element(ch, true), "{tube:?} channel {ch_idx}");
+                let weights = build_vertical_weights(ch.sigma_v_lines);
+                let passes = UniformPasses { weights: &weights, x };
+                let peak = ch.peak_signal_na;
+                let photo = |_: usize, r: usize, _: usize, t: f64| {
+                    let frame = (t * FRAME_RATE).floor() as usize;
+                    let lit = (r / PATH_BAND_ROWS + PATH_BAND_PERIOD - frame % PATH_BAND_PERIOD)
+                        % PATH_BAND_PERIOD
+                        == 0;
+                    let ramp = PATH_FLOOR + PATH_RAMP * r as f64 / ACTIVE_H as f64;
+                    peak * if lit { PATH_HIGHLIGHT } else { ramp }
+                };
+                let n_state = if needs_element_state(ch) { N_SUB } else { 0 };
+                let mut q = [vec![0.0; N_SUB], vec![0.0; N_SUB]];
+                let mut t = [vec![0.0; N_SUB], vec![0.0; N_SUB]];
+                let mut st = [vec![[0.0; STATE_LEN]; n_state], vec![[0.0; STATE_LEN]; n_state]];
+                let mut raw = [vec![0.0; SCAN_ROWS], vec![0.0; SCAN_ROWS]];
+                for frame in 0..PATH_FRAMES {
+                    let [q0, q1] = &mut q;
+                    let [t0, t1] = &mut t;
+                    let [s0, s1] = &mut st;
+                    let [r0, r1] = &mut raw;
+                    scan_column_by_pass(
+                        ch_idx, ch, &passes, frame, x, GUARD_SUB, N_SUB, None, q0, t0, s0, r0,
+                        &photo, true,
+                    );
+                    scan_column_by_element(
+                        ch_idx, ch, &passes, frame, x, GUARD_SUB, N_SUB, None, q1, t1, s1, r1,
+                        &photo,
+                    );
+                    let at = format!("{tube:?} channel {ch_idx} frame {frame}");
+                    assert!(same_bits(r0, r1), "{at}: signal");
+                    assert!(same_bits(q0, q1), "{at}: charge");
+                    assert!(same_bits(t0, t1), "{at}: last read");
+                    assert!(
+                        s0.iter().zip(s1.iter()).all(|(a, b)| same_bits(a, b)),
+                        "{at}: traps and held charge"
+                    );
+                }
+                assert!(raw[0].iter().any(|&s| s > 0.0), "{tube:?} channel {ch_idx}: no signal read");
+            }
+        }
     }
 }
