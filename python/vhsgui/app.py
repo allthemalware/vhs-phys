@@ -10,10 +10,11 @@ import os
 import random
 import shutil
 import tempfile
+from collections.abc import Sequence
 from dataclasses import dataclass, replace
 from pathlib import Path
 
-from PySide6.QtCore import QEventLoop, QPointF, QRect, QRectF, Qt, QTimer, QUrl, Signal
+from PySide6.QtCore import QEventLoop, QPoint, QPointF, QRect, QRectF, Qt, QTimer, QUrl, Signal
 from PySide6.QtGui import (
     QBrush,
     QCloseEvent,
@@ -44,6 +45,7 @@ from PySide6.QtWidgets import (
     QLabel,
     QLineEdit,
     QMainWindow,
+    QMenu,
     QMessageBox,
     QPlainTextEdit,
     QProgressBar,
@@ -59,8 +61,10 @@ from PySide6.QtWidgets import (
 )
 
 from vhsgui import backend
+from vhsgui.lanes import ROWS_VISIBLE_PANELS, ROWS_VISIBLE_SCHEMATIC, LaneStrip, checked_points
 from vhsgui.model import (
     AUDIO_MODES,
+    AUTOMATABLE_KEYS,
     CAMERA_BEAM_OFF_RANGE,
     CAMERA_BEAM_RATIO_RANGE,
     CAMERA_BLOOMING_RANGE,
@@ -92,6 +96,7 @@ from vhsgui.model import (
     Frames,
     GuiError,
     JobState,
+    LanePoint,
     Look,
     MediaInfo,
     PreviewPlan,
@@ -276,6 +281,11 @@ SCHEMATIC_BOTTOM_STYLE = (
 )
 # A plain widget's layout ignores the style sheet's border and padding, so the frame needs its own margin.
 SCHEMATIC_BOTTOM_MARGIN = 3
+# A knob that has a lane: its label in the panels is picked out in this style (the schematic draws a diamond).
+LANE_MARK_STYLE = "color: #d98200; font-weight: bold;"
+AUTOMATE_TEXT = "Automate"
+REMOVE_LANE_TEXT = "Remove lane"
+IRIS_GROUP = "Camera"  # the group of the iris's lane spec; the iris is a look field, not a condition field
 # Page names are shared by the buttons and the command-line entry point.
 SCHEMATIC_CAMERA = "camera"
 SCHEMATIC_CIRCUIT = "circuit"
@@ -1128,6 +1138,7 @@ class MainWindow(QMainWindow):
         self._schematic_booted: set[str] = set()
         self._sync_guard = False
         self._schematic_baseline: dict[str, object] = {}
+        self._shown_plan: PreviewPlan | None = None  # the plan of the frames on show: where in the clip they are
         self.original_frames: Frames | None = None
         self.processed_frames: Frames | None = None
         self._frame_index = 0
@@ -1147,6 +1158,16 @@ class MainWindow(QMainWindow):
         self._render_expected = 0
         self._rendered_path: Path | None = None
 
+        # The lanes live in the strip, which sits under the preview's timeline in both modes.
+        self.lane_strip = LaneStrip()
+        self.lane_strip.edited.connect(self._on_lane_edited)
+        self.lane_strip.removeRequested.connect(self.remove_lane)
+        self._lane_specs: dict[str, FieldSpec] = {spec.key: spec for spec in CONDITION_FIELDS if spec.key in AUTOMATABLE_KEYS}
+        self._lane_specs["iris_stops"] = FieldSpec(
+            "iris_stops", "Iris", IRIS_GROUP, "float", *IRIS_STOPS_RANGE, IRIS_STEP, "stops", IRIS_HELP
+        )
+        self._float_labels: dict[str, QLabel] = {}  # the labels of the knobs that can have a lane
+        self._look_knobs: dict[str, QDoubleSpinBox] = {}  # the look fields that can have a lane
         self._spins: dict[str, QDoubleSpinBox] = {}
         self._checks: dict[str, QCheckBox] = {}
         self._choice_boxes: dict[str, QComboBox] = {}
@@ -1278,7 +1299,123 @@ class MainWindow(QMainWindow):
             camera_cold_start_c=self.camera_cold_start_spin.value(),
             camera_idle_s=self.camera_idle_spin.value(),
             camera_beam_off_s=self.camera_beam_off_spin.value(),
+            automation={key: self.lane_strip.points(key) for key in self.lane_strip.keys()},
         )
+
+    # ------------------------------------------------------------ lanes
+
+    def lane_keys(self) -> tuple[str, ...]:
+        """The knobs that have a lane, in the order the lanes were added."""
+        return self.lane_strip.keys()
+
+    def add_lane(self, key: str) -> None:
+        """Gives a knob a lane with one point at the playhead and no offset. `look()` always carries every
+        condition value, so a lane on a magnet knob has the knob's current value to ride on."""
+        if key not in AUTOMATABLE_KEYS:
+            raise GuiError(f"'{key}' cannot be automated")
+        if key not in self._lane_specs:
+            raise GuiError(f"'{key}' has no knob in the window")
+        if key in self.lane_strip.keys():
+            return
+        self.lane_strip.add_lane(self._lane_specs[key], (LanePoint(float(self._playhead_frame()), 0.0),))
+        self._lanes_changed()
+
+    def remove_lane(self, key: str) -> None:
+        if key in self.lane_strip.keys():
+            self.lane_strip.remove_lane(key)
+            self._lanes_changed()
+
+    def set_lane_points(self, key: str, points: Sequence[LanePoint]) -> None:
+        if key not in self.lane_strip.keys():
+            raise GuiError(f"There is no lane on '{key}'")
+        self.lane_strip.set_points(key, checked_points(key, points))
+        self._lanes_changed()
+
+    def lane_menu(self, key: str, menu: QMenu | None = None) -> QMenu:
+        """The menu of a knob that can have a lane: one action, to add the lane or to remove it. Given a
+        menu (a field's own), the action goes at its end."""
+        menu = menu if menu is not None else QMenu(self)
+        if menu.actions():
+            menu.addSeparator()
+        if key in self.lane_strip.keys():
+            action = menu.addAction(REMOVE_LANE_TEXT)
+            action.triggered.connect(lambda _checked=False: self.remove_lane(key))
+        else:
+            action = menu.addAction(AUTOMATE_TEXT)
+            action.triggered.connect(lambda _checked=False: self.add_lane(key))
+        action.setObjectName("laneAction")
+        return menu
+
+    def _show_lane_menu(self, key: str, global_pos: QPoint, menu: QMenu | None = None) -> None:
+        menu = self.lane_menu(key, menu)
+        menu.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
+        menu.popup(global_pos)
+
+    def _add_lane_menu(self, key: str, *widgets: QWidget) -> None:
+        """Right-clicking any part of a knob's row offers its lane menu."""
+        for widget in widgets:
+            widget.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+            widget.customContextMenuRequested.connect(
+                lambda pos, owner=widget: self._show_lane_menu(key, owner.mapToGlobal(pos))
+            )
+            line = widget.lineEdit() if isinstance(widget, QDoubleSpinBox) else None
+            if line is not None:
+                # the box's text keeps its cut and paste menu, with the lane action below
+                line.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+                line.customContextMenuRequested.connect(
+                    lambda pos, owner=line: self._show_lane_menu(key, owner.mapToGlobal(pos), owner.createStandardContextMenu())
+                )
+
+    def _lanes_changed(self) -> None:
+        """After lanes came or went or were set: the marks, the strip's numbers, the dock's room and a stale preview."""
+        self._refresh_lanes()
+        self._sync_lane_marks()
+        self._fit_schematic_bottom()
+        self._set_stale(True)
+
+    def _on_lane_edited(self, _key: str) -> None:
+        self._set_stale(True)
+
+    def _sync_lane_marks(self) -> None:
+        automated = set(self.lane_strip.keys())
+        for key, label in self._float_labels.items():
+            label.setStyleSheet(LANE_MARK_STYLE if key in automated else "")
+            label.setProperty("automated", key in automated)
+        for view in self._schematic_views:
+            view.set_automated(automated.intersection(view.control_ids()))
+
+    def _fit_schematic_bottom(self) -> None:
+        # the dock under the schematic grows by the strip, which sits in it in that mode
+        self._schematic_bottom.setMaximumHeight(SCHEMATIC_BOTTOM_MAX_HEIGHT + self.lane_strip.strip_height())
+
+    def _knob_value(self, key: str) -> float:
+        return self._look_knobs[key].value() if key in self._look_knobs else self._spins[key].value()
+
+    def _playhead_frame(self) -> int:
+        """The frame the preview shows, or the one the position slider points at while none is shown."""
+        plan = self._shown_plan
+        if plan is not None:
+            return plan.start_frame + self._frame_index
+        return round(self._position_s() * fps_of(self.standard_combo.currentData()))
+
+    def _refresh_lanes(self) -> None:
+        """Hands the strip what it shows: the knobs, the length of the clip, the preview's span and the playhead."""
+        strip = self.lane_strip
+        for key in strip.keys():
+            strip.set_knob_value(key, self._knob_value(key))
+        standard = self.standard_combo.currentData()
+        info = self._info
+        strip.set_frame_count(info.frames_at(standard) if info is not None and info.duration > 0 else 0)
+        plan = self._shown_plan
+        strip.set_preview_span(None if plan is None else (plan.start_frame, plan.start_frame + plan.frames))
+        strip.set_playhead(self._playhead_frame())
+
+    def _restore_lanes(self, automation: dict[str, tuple[LanePoint, ...]]) -> None:
+        """Makes the lanes those of a look: the others go, the order is the look's."""
+        self.lane_strip.clear()
+        for key, points in automation.items():
+            self.lane_strip.add_lane(self._lane_specs[key], checked_points(key, points))
+        self._lanes_changed()
 
     def open_input(self, path: str) -> None:
         self._open(path, interactive=False)
@@ -1357,6 +1494,8 @@ class MainWindow(QMainWindow):
         for view in self._schematic_views:
             view.valueChanged.connect(self._on_schematic_value_changed)
             view.resetRequested.connect(self._reset_schematic_value)
+            view.automateRequested.connect(self._show_lane_menu)
+            view.set_automatable([key for key in AUTOMATABLE_KEYS if key in view.control_ids()])
         self.preview.image_changed.connect(self._sync_screen_image)
         self._sync_screen_image()
 
@@ -1452,12 +1591,13 @@ class MainWindow(QMainWindow):
             self._panels_area.widget(0).layout().removeWidget(self._output_group)
             preview_column = self._panels_area.widget(1)
             preview_layout = preview_column.layout()
-            for widget in (self._playback_row, self._position_row, self._preview_row):
+            for widget in (self._playback_row, self._position_row, self.lane_strip, self._preview_row):
                 preview_layout.removeWidget(widget)
             self._schematic_bottom.layout().addWidget(self._input_group, 0, 0)
             activity_layout = self._schematic_activity.layout()
             activity_layout.addWidget(self._playback_row)
             activity_layout.addWidget(self._position_row)
+            activity_layout.addWidget(self.lane_strip)
             activity_layout.addWidget(self._preview_row)
             self._schematic_bottom.layout().addWidget(self._output_group, 0, 2)
         else:
@@ -1467,6 +1607,7 @@ class MainWindow(QMainWindow):
             activity = bottom_layout.itemAtPosition(0, 1).widget()
             activity.layout().removeWidget(self._playback_row)
             activity.layout().removeWidget(self._position_row)
+            activity.layout().removeWidget(self.lane_strip)
             activity.layout().removeWidget(self._preview_row)
             left = self._panels_area.widget(0)
             scroll = left.layout().itemAt(0).widget()
@@ -1475,7 +1616,10 @@ class MainWindow(QMainWindow):
             preview_layout = self._panels_area.widget(1).layout()
             preview_layout.insertWidget(1, self._playback_row)
             preview_layout.insertWidget(2, self._position_row)
-            preview_layout.insertWidget(3, self._preview_row)
+            preview_layout.insertWidget(3, self.lane_strip)
+            preview_layout.insertWidget(4, self._preview_row)
+        # a widget is hidden by changing parents, and the dock has room for fewer rows than the panels
+        self.lane_strip.set_visible_rows(ROWS_VISIBLE_SCHEMATIC if enabled else ROWS_VISIBLE_PANELS)
 
     def _grow_for_schematic(self) -> None:
         if self.isMaximized() or self.isFullScreen():
@@ -1578,6 +1722,9 @@ class MainWindow(QMainWindow):
         iris_label = QLabel("Iris")
         for widget in (iris_label, self.iris_spin):
             widget.setToolTip(IRIS_HELP)
+        self._look_knobs["iris_stops"] = self.iris_spin
+        self._float_labels["iris_stops"] = iris_label
+        self._add_lane_menu("iris_stops", iris_label, self.iris_spin)
 
         self.camera_layout_combo = QComboBox()
         self.camera_layout_combo.setObjectName("field_camera_layout")
@@ -1829,6 +1976,9 @@ class MainWindow(QMainWindow):
         grid.addWidget(slider, row, 1)
         grid.addWidget(spin, row, 2)
         self._spins[spec.key] = spin
+        if spec.key in AUTOMATABLE_KEYS:
+            self._float_labels[spec.key] = label
+            self._add_lane_menu(spec.key, label, slider, spin)
 
     def _build_advanced_group(self) -> QGroupBox:
         box = QGroupBox("Advanced")
@@ -1995,6 +2145,7 @@ class MainWindow(QMainWindow):
         self._position_row = QWidget()
         self._position_row.setLayout(position)
         layout.addWidget(self._position_row)
+        layout.addWidget(self.lane_strip)
 
         self.length_spin = QDoubleSpinBox()
         self.length_spin.setObjectName("lengthSpin")
@@ -2223,6 +2374,7 @@ class MainWindow(QMainWindow):
         self._sync_schematic()
 
     def _on_look_changed(self, *_args: object) -> None:
+        self._refresh_lanes()
         if not self._loading:
             self._set_stale(True)
             if not self._sync_guard:
@@ -2347,6 +2499,7 @@ class MainWindow(QMainWindow):
             widget.blockSignals(False)
         self._update_camera_enabled()
         self.advanced_edit.setPlainText(look.advanced)
+        self._restore_lanes(look.automation)
         self._set_stale(True)
         self._sync_schematic()
         self._set_status(f"Look loaded from {path}")
@@ -2367,6 +2520,9 @@ class MainWindow(QMainWindow):
                 valid = isinstance(value, (int, float)) and not isinstance(value, bool)
             if not valid:
                 raise GuiError(f"Look file: '{spec.key}' has an unusable value")
+        for key in look.automation:
+            if key not in self._lane_specs:
+                raise GuiError(f"Look file: '{key}' has no knob in the window to automate")
 
     # ------------------------------------------------------------ save frame
 
@@ -2523,10 +2679,12 @@ class MainWindow(QMainWindow):
         self.original_frames = None
         self.processed_frames = None
         self._frame_index = 0
+        self._shown_plan = None
         self._set_stale(False)
         self._sync_frame_slider()
         self.frame_label.setText("")
         self._set_view_mode(MODE_ORIGINAL)
+        self._refresh_lanes()
         self._update_controls()
 
     def _frame_count(self) -> int:
@@ -2618,6 +2776,7 @@ class MainWindow(QMainWindow):
         self._sync_frame_slider()
         standard = self._frames_standard
         self.frame_label.setText(f"{_clock(frame_time(self._frame_index, standard))} / {_clock(frame_time(count, standard))}")
+        self._refresh_lanes()
 
     def _set_playing(self, playing: bool) -> None:
         playing = playing and self._frame_count() > 1
@@ -2802,6 +2961,7 @@ class MainWindow(QMainWindow):
         self.original_frames = original
         self.processed_frames = processed
         self._frames_standard = previewed.standard if previewed is not None else DEFAULT_STANDARD
+        self._shown_plan = plan
         self._frame_index = 0
         self._set_stale(previewed != self.look())
         self.progress_bar.setValue(PROGRESS_FULL)

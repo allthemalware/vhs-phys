@@ -3,7 +3,7 @@
 Public surface (docs/design/FORMAT.md describes the data it draws):
 
     SchematicView(parent=None, *, data_dir=None)
-    valueChanged(id, value) / resetRequested(id)
+    valueChanged(id, value) / resetRequested(id) / automateRequested(id, global position)
     control_ids() / value(id) / values() / set_value(id, value, emit=False)
     choices(id) / set_choices(id, names)
     set_baseline(values) / is_edited(id)
@@ -11,6 +11,7 @@ Public surface (docs/design/FORMAT.md describes the data it draws):
     hover_control() / current_control() / set_current_control(id)
     set_help({id: text}) / hint_text()
     set_enabled(id, on) / is_enabled(id)
+    set_automatable(ids) / automatable() / set_automated(ids) / automated() / is_automated(id)
     visible_labels() -> list[str]          the texts of the labels drawn now, in layout order
     visible_glyphs() -> list[str]          the glyph names of the instances drawn now, in layout order
     set_screen_image(image) / screen_image() / screen_rect() / set_tv_zoom(on) / tv_zoomed()
@@ -24,11 +25,12 @@ from __future__ import annotations
 
 import math
 import time
+from collections.abc import Iterable
 from pathlib import Path
 from typing import Any
 
-from PySide6.QtCore import QEvent, QPointF, QRect, QRectF, QTimer, Qt, Signal
-from PySide6.QtGui import QColor, QFont, QFontMetricsF, QImage, QKeyEvent, QMouseEvent, QPainter, QPaintEvent
+from PySide6.QtCore import QEvent, QPoint, QPointF, QRect, QRectF, QTimer, Qt, Signal
+from PySide6.QtGui import QColor, QFont, QFontMetricsF, QImage, QKeyEvent, QMouseEvent, QPainter, QPaintEvent, QPolygonF
 from PySide6.QtGui import QGuiApplication
 from PySide6.QtWidgets import QSizePolicy, QWidget
 
@@ -51,11 +53,17 @@ FLICKER_INTERVAL_S = 0.1
 UPDATE_MARGIN = 8.0
 # Pulses stop before the arrow head so the arrow remains part of the static layer.
 PULSE_ARROW_CLEARANCE = 11.0
+# A control with a lane carries a small diamond, the keyframe mark, after its label.
+LANE_MARK_GAP = 6.0  # from the end of the label
+LANE_MARK_HALF = 3.5  # half the width and height of the diamond
+LANE_MARK_BASELINE = 8.0  # from the top of the control row to the middle of the diamond
+LANE_MARK_BACKING = 2.0  # how far the dotted leader is cleared around the diamond
 
 
 class SchematicView(QWidget):
     valueChanged = Signal(str, object)
     resetRequested = Signal(str)
+    automateRequested = Signal(str, QPoint)  # a right-click on an automatable control: its id and the global position
 
     def __init__(self, parent: QWidget | None = None, *, data_dir: str | Path | None = None) -> None:
         super().__init__(parent)
@@ -63,6 +71,8 @@ class SchematicView(QWidget):
         self._controls = {control.id: control for control in self._data.controls}
         self._values: dict[str, Any] = {control.id: self._default(control) for control in self._data.controls}
         self._enabled: dict[str, bool] = {control.id: True for control in self._data.controls}
+        self._automatable: set[str] = set()
+        self._automated: set[str] = set()
         self._baseline: dict[str, Any] = {}
         self._choices: dict[str, list[str]] = {control.id: list(control.choices) for control in self._data.controls if control.kind == "choice"}
         self._help: dict[str, str] = {}
@@ -163,6 +173,34 @@ class SchematicView(QWidget):
         if control_id not in self._controls:
             raise KeyError(control_id)
         return self._enabled[control_id]
+
+    def _known(self, control_ids: Iterable[str]) -> set[str]:
+        ids = set(control_ids)
+        for control_id in ids:
+            if control_id not in self._controls:
+                raise KeyError(control_id)
+        return ids
+
+    def set_automatable(self, control_ids: Iterable[str]) -> None:
+        """The sliders and steppers that can have a lane: a right-click on one asks for the lane menu
+        (`automateRequested`) instead of setting the value."""
+        self._automatable = self._known(control_ids)
+
+    def automatable(self) -> list[str]:
+        return [control.id for control in self._data.controls if control.id in self._automatable]
+
+    def set_automated(self, control_ids: Iterable[str]) -> None:
+        """The controls that have a lane now; each shows a mark."""
+        self._automated = self._known(control_ids)
+        self._touch()
+
+    def automated(self) -> list[str]:
+        return [control.id for control in self._data.controls if control.id in self._automated]
+
+    def is_automated(self, control_id: str) -> bool:
+        if control_id not in self._controls:
+            raise KeyError(control_id)
+        return control_id in self._automated
 
     def _snap(self, control: Control, value: Any) -> Any:
         if control.kind == "choice":
@@ -466,6 +504,12 @@ class SchematicView(QWidget):
         if self._current != control_id:
             self._current = control_id
             self._touch()
+        if event.button() == Qt.MouseButton.RightButton and control_id in self._automatable and control.kind in ("slider", "stepper"):
+            # A choice keeps its right-click (one step back); a knob that can have a lane asks for the lane menu.
+            self.automateRequested.emit(control_id, event.globalPosition().toPoint())
+            self.setFocus(Qt.FocusReason.MouseFocusReason)
+            event.accept()
+            return
         self._press_snapshot = (control_id, self._values[control_id])
         canvas = self._canvas_point(point)
         if control.kind == "slider":
@@ -763,12 +807,28 @@ class SchematicView(QWidget):
                 baseline_fraction,
                 enabled,
             )
+            if control.id in self._automated:
+                self._draw_lane_mark(painter, control)
         draw_hint(painter, ctx, self._data.hint, self._fit_hint(self.hint_text()))
         painter.end()
         image.setDevicePixelRatio(device_ratio)
         self._base_cache = image
         self._base_cache_key = key
         return image
+
+    def _draw_lane_mark(self, painter: QPainter, control: Control) -> None:
+        """A diamond after the control's label, on the dotted leader."""
+        reach = QFontMetricsF(self._font()).horizontalAdvance(control.label)
+        x = control.x + reach + LANE_MARK_GAP + LANE_MARK_HALF
+        y = control.y + LANE_MARK_BASELINE
+        half = LANE_MARK_HALF
+        painter.save()
+        painter.setPen(Qt.PenStyle.NoPen)
+        clear = half + LANE_MARK_BACKING
+        painter.fillRect(QRectF(x - clear, y - clear, 2 * clear, 2 * clear), color(self._data.theme, "bg"))
+        painter.setBrush(color(self._data.theme, "warn"))
+        painter.drawPolygon(QPolygonF([QPointF(x, y - half), QPointF(x + half, y), QPointF(x, y + half), QPointF(x - half, y)]))
+        painter.restore()
 
     def _ensure_effect_cache(self, width: int, device_ratio: float) -> QImage:
         height = round(width * CANVAS_HEIGHT / CANVAS_WIDTH)
