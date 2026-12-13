@@ -32,3 +32,29 @@ lane cannot push the transport further than the knob goes. Parameters that did n
   whatever `tension_error` gives.
 * **The sound.** The linear audio track builds its own transport and tape from the parameters and does not follow these
   lanes yet.
+
+## Lanes: the supply
+
+`mains_sag` and `mains_hz` move the two condition keys of the same name while the clip plays. A lane is read at the time
+of each RF sample (its frame position is the time times the frame rate), so the ripple on the deck's supply rail follows
+it continuously, not from one track to the next. The mains frequency lane also moves the hum and the buzz of the outside
+world (`interference.mains_hz`), which keeps its own lane of the same name.
+
+* **`mains_sag`** (offset to the key, a fraction of the mains voltage; the sum is kept in 0 to 0.2, `MAINS_SAG_RANGE`).
+  A deeper sag leaves the filter capacitor less headroom, so the hum and the switch-mode ripple that leak into the video
+  path grow once the rail falls below what the amplifiers need. The levels are the figures `condition::supply` gives for
+  the knobs plus the lane.
+* **`mains_hz`** (offset to the key, in Hz). A higher frequency charges the capacitor more often, so the ripple falls; the
+  levels come from `condition::supply` for the moved frequency. The angle of the 2 x mains ripple is the knob's angle plus
+  `2 pi 2` times the cycles the lane has added (its integral over time, `SupplyParams::hum_angle_at`), so the ripple
+  changes its pitch without a jump in its phase.
+
+What was configured on top of the condition (a `hum_ire` set by hand, say) stays on top: the ripple moves by the difference
+between the supply for the knobs moved by the lanes and the supply for the knobs as they stand. Parameters that did not
+come from a condition carry no supply knobs (`Params::supply_knobs` is `None`) and take both lanes as nothing. A
+schedule without the two tracks leaves the supply as the knobs give it, bit for bit.
+
+* **Where it goes.** In a `Chain` the supply lanes go with the last generation, with the outside world's: the supply of the
+  deck the viewer is watching.
+* **The sound.** The linear audio track reads the hum level from the supply as configured and does not follow these lanes
+  yet.

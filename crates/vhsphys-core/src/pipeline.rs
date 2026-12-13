@@ -18,7 +18,7 @@ use super::composite::CompositeParams;
 use super::consts::*;
 use super::crt;
 use super::decode::{decode_baseband, demod_chroma, DecodeParams, StreamView, BURST_MEASURE_LEN, BURST_MEASURE_START};
-use super::electronics::{process_segment, DeckParams};
+use super::electronics::{process_segment, DeckParams, SupplyLanes};
 use super::format::TapeSpeed;
 use super::head::*;
 use super::interference::{head_signal_gain, rf_pickup_add};
@@ -650,13 +650,20 @@ impl Session {
         self.attach_lanes();
     }
 
-    /// Give the outside world the lanes of the schedule this session now holds (none for no schedule, or one without such
-    /// tracks), in the parameters the picture tube and the decoder read and in those the head's signal is rendered from.
-    /// The context the RF is rendered from holds its own copy of the parameters, so both are set.
+    /// Give the outside world and the deck's supply the lanes of the schedule this session now holds (none for no schedule,
+    /// or one without such tracks), in the parameters the picture tube and the decoder read and in those the head's signal
+    /// is rendered from. The context the RF is rendered from holds its own copy of the parameters, so both are set. The
+    /// supply lanes move the knobs the condition gave, so parameters that did not come from a condition get none.
     fn attach_lanes(&mut self) {
         let lanes = self.automation.as_deref().and_then(|s| InterferenceLanes::from_schedule(s, FRAME_RATE)).map(Arc::new);
         self.params.interference.lanes = lanes.clone();
         self.cx.p.interference.lanes = lanes;
+        let supply = match (&self.params.supply_knobs, self.automation.as_deref()) {
+            (Some(knobs), Some(schedule)) => SupplyLanes::from_schedule(knobs.clone(), schedule, FRAME_RATE).map(Arc::new),
+            _ => None,
+        };
+        self.params.deck.supply.lanes = supply.clone();
+        self.cx.p.deck.supply.lanes = supply;
     }
 
     pub fn with_automation(mut self, schedule: AutomationSchedule) -> Self {
@@ -1133,8 +1140,8 @@ impl Chain {
     /// the viewer is watching, so it is not handed to every generation. With one stage that stage takes the whole
     /// schedule. With more, the first stage (the only one fed with camera frames) takes only the camera tracks, the last
     /// stage (the deck and picture tube the viewer sees) takes the whole schedule and the stages between take none. The
-    /// outside world's tracks (the phone, the radio, the shielding, the ground loop, the stray field, the dimmer) go with the
-    /// last stage, as the head magnet's do.
+    /// outside world's tracks (the phone, the radio, the shielding, the ground loop, the stray field, the dimmer) and the
+    /// supply's (the mains sag and frequency) go with the last stage, as the head magnet's do.
     pub fn set_automation(&mut self, schedule: Option<AutomationSchedule>) {
         let whole = schedule.map(Arc::new);
         self.automation = whole.clone();
@@ -1148,7 +1155,7 @@ impl Chain {
             } else {
                 None
             };
-            // the outside world's tracks go where the rest of the deck's and the television's do
+            // the outside world's and the supply's tracks go where the rest of the deck's and the television's do
             stage.attach_lanes();
         }
     }

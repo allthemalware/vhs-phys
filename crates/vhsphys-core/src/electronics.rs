@@ -151,6 +151,12 @@ impl SupplyLanes {
 }
 
 impl SupplyParams {
+    /// Whether the supply can add anything: a ripple level in the knobs, or lanes that may raise one (a deck whose
+    /// supply is quiet at the knobs can be pushed into ripple by a sag lane).
+    fn is_active(&self) -> bool {
+        self.hum_ire != 0.0 || self.smps_ire != 0.0 || self.lanes.is_some()
+    }
+
     /// The lane values (sag, Hz) at RF time `t_s`, or `None` without lanes.
     fn lane_offsets(&self, t_s: f64) -> Option<(&SupplyLanes, f64, f64)> {
         let l = self.lanes.as_deref()?;
@@ -240,21 +246,25 @@ pub struct SegmentOut {
 /// what makes hum bars visible. Hum is the 2 x mains ripple (a full-wave
 /// rectified waveform, sharper as the filter capacitor's ESR grows); a switch
 /// mode supply adds a fixed-frequency ripple that beats with the line rate.
+///
+/// The ripple levels and the angle of the 2 x mains ripple are read at the time of the sample, so the mains sag and
+/// frequency lanes move them while the clip plays; without lanes they are the supply's own values, to the bit.
 pub fn supply_disturbance(s: &SupplyParams, g: i64) -> (f32, f32) {
     let t = g as f64 / FS_RF;
+    let (hum_ire, smps_ire) = s.ripple_ire_at(t);
     let (mut add, mut gain) = (0.0, 0.0);
-    if s.hum_ire != 0.0 {
-        let w = 2.0 * std::f64::consts::PI * 2.0 * s.mains_hz * t + s.phase;
+    if hum_ire != 0.0 {
+        let w = s.hum_angle_at(t);
         let saw = (w.sin()
             + 0.35 * s.ripple_peakiness * (2.0 * w).sin()
             + 0.2 * s.ripple_peakiness * (3.0 * w).sin())
             / (1.0 + 0.35 * s.ripple_peakiness);
-        add += 0.5 * s.hum_ire * saw;
-        gain += 0.5 * s.hum_ire / 100.0 * 0.8 * saw;
+        add += 0.5 * hum_ire * saw;
+        gain += 0.5 * hum_ire / 100.0 * 0.8 * saw;
     }
-    if s.smps_ire != 0.0 {
+    if smps_ire != 0.0 {
         let w = 2.0 * std::f64::consts::PI * s.smps_hz * t + 1.7 * s.phase;
-        add += 0.5 * s.smps_ire * w.sin();
+        add += 0.5 * smps_ire * w.sin();
     }
     (add as f32, gain as f32)
 }
@@ -361,7 +371,7 @@ impl<'a> DeckStream<'a> {
         } else {
             None
         };
-        let have_supply = p.supply.hum_ire != 0.0 || p.supply.smps_ire != 0.0;
+        let have_supply = p.supply.is_active();
         let dc_error = p.dc_error_ire as f32;
         let piece_cap = DECK_PIECE_RF.max(DECK_STARTUP_RF);
         let bb_cap = piece_cap / OS + 4;
@@ -1093,7 +1103,7 @@ mod tests {
         }
 
         // ---- supply disturbances and detuning ----
-        let have_supply = p.supply.hum_ire != 0.0 || p.supply.smps_ire != 0.0;
+        let have_supply = p.supply.is_active();
         let mut luma = Vec::with_capacity(nb);
         for k in 0..nb {
             let mut v = lb[k];
