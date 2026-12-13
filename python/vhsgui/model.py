@@ -181,6 +181,35 @@ CONDITION_FIELDS: tuple[FieldSpec, ...] = (
 # ---------------------------------------------------------------------------
 
 
+# Knobs a lane can move while the clip plays: condition keys and Look fields. A lane holds offsets in the
+# knob's own units, added to the knob (the knob stays live). The list grows as the engine learns to move more.
+AUTOMATABLE_KEYS: tuple[str, ...] = (
+    "tracking_error_um",
+    "tracking_slope_um",
+    "phone_distance_cm",
+    "radio_field_vpm",
+    "shielding_db",
+    "ground_loop_mv",
+    "stray_field_ut",
+    "dimmer_angle_deg",
+    "crt_magnet_z_cm",
+    "crt_magnet_cm",
+    "crt_magnet_angle_deg",
+    "head_magnet_cm",
+    "iris_stops",
+)
+# The curve from a lane point to the next, as the engine's automation reads it.
+LANE_INTERPOLATIONS = ("hold", "linear", "smooth", "cosine")
+DEFAULT_LANE_INTERPOLATION = "linear"
+
+
+@dataclass(frozen=True)
+class LanePoint:
+    frame: float  # absolute frame of the input (0 = its first frame)
+    value: float  # offset added to the knob, in the knob's units
+    interp: str = DEFAULT_LANE_INTERPOLATION  # one of LANE_INTERPOLATIONS: the curve to the next point
+
+
 @dataclass(frozen=True)
 class PresetInfo:
     name: str
@@ -234,6 +263,8 @@ class Look:
     camera_cold_start_c: float = DEFAULT_CAMERA_COLD_START_C  # within CAMERA_COLD_START_RANGE; only matters with cold start
     camera_idle_s: float = DEFAULT_CAMERA_IDLE_S  # within CAMERA_IDLE_RANGE; only matters with a tube
     camera_beam_off_s: float = DEFAULT_CAMERA_BEAM_OFF_S  # within CAMERA_BEAM_OFF_RANGE; only matters with a tube
+    # Lanes: an AUTOMATABLE_KEYS key to its points in frame order. A key is present only while its lane exists.
+    automation: dict[str, tuple[LanePoint, ...]] = field(default_factory=dict)
 
 
 @dataclass
