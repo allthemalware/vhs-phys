@@ -64,7 +64,7 @@ nothing more.
 
 ## What helped
 
-- A batch runs as one graph of tasks (record a track, play back its RF, run the deck over a segment, decode and scan a frame), each started as soon as its inputs exist, so no worker waits at a stage boundary; the source frames are encoded in parallel and the command line tool writes its output on a thread of its own. Larger batches now help: `--batch 24` is about 12 % faster than the default 8 at 16 threads.
+- A batch runs as one graph of tasks (record a track, play back its RF, run the deck over a segment, decode and scan a frame), each started as soon as its inputs exist, so no worker waits at a stage boundary; the source frames are encoded in parallel and the command line tool writes its output on a thread of its own. Larger batches help with more threads: at 16 threads `--batch 24` is about 12 % faster than a batch of 8, and 16 about 9 %; at 8 threads (the i3) 8, 16 and 24 run at the same speed. So the default batch is one frame per worker thread, at least 8 and at most 24; each frame more in a batch holds about 8 MB.
 - The deck and the record stage take their signal through all their steps a few lines at a time, every filter and the discriminator carrying their state from piece to piece, so the working buffers stay in the cache.
 - Independent filters share one pass over the signal; the luma FIR computes several outputs side by side; the pulse sum runs over a slice; the colour-under carrier comes from a table by column; line and column counters replace a division per sample.
 

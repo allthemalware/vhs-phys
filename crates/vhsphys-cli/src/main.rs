@@ -45,8 +45,14 @@ const CONDITION_TABLE: &str = "condition";
 /// The most generations a chain of dubs may have.
 const MAX_GENERATIONS: u8 = 8;
 
-/// Queue several default batches so encoding can overlap with simulation.
-const WRITER_QUEUE_FRAMES: usize = 24;
+/// Batches the writer may hold, so encoding can overlap with simulation.
+const WRITER_QUEUE_BATCHES: usize = 3;
+
+/// The default batch is one frame per worker thread within these bounds: below 8 the workers wait at
+/// the ends of each batch, and each frame more holds about 8 MB. At 16 threads a batch of 16 measured
+/// 9 to 12 % faster than 8; at 8 threads 8, 16 and 24 measured the same.
+const MIN_DEFAULT_BATCH: usize = 8;
+const MAX_DEFAULT_BATCH: usize = 24;
 
 /// What the wizard offers for the camera exposure (stops) and for the generations; Enter takes them.
 const WIZARD_IRIS_STOPS: &str = "2.0";
@@ -346,9 +352,9 @@ struct RunArgs {
     /// Worker threads (default: all cores).
     #[arg(long)]
     threads: Option<usize>,
-    /// Frames processed per parallel batch.
-    #[arg(long, default_value_t = 8)]
-    batch: usize,
+    /// Frames processed per parallel batch (default: one per worker thread, from 8 to 24).
+    #[arg(long)]
+    batch: Option<usize>,
     /// Skip the tape/deck model: only encode to the standard's raster and decode again (framing check).
     #[arg(long)]
     bypass: bool,
@@ -1083,8 +1089,9 @@ impl RunningPipe<'_> {
         let t0 = Instant::now();
         let mut n_in = 0usize;
         let limit = a.frames.unwrap_or(usize::MAX);
+        let batch = a.batch.unwrap_or_else(|| rayon::current_num_threads().clamp(MIN_DEFAULT_BATCH, MAX_DEFAULT_BATCH)).max(1);
         let mut frame = Frame::new(source.w, source.h);
-        let (tx, rx) = std::sync::mpsc::sync_channel::<Vec<u8>>(WRITER_QUEUE_FRAMES);
+        let (tx, rx) = std::sync::mpsc::sync_channel::<Vec<u8>>(WRITER_QUEUE_BATCHES * batch);
         let n_out = std::thread::scope(|scope| -> Result<usize> {
             let writer = scope.spawn(move || -> std::io::Result<usize> {
                 let mut count = 0usize;
@@ -1108,8 +1115,8 @@ impl RunningPipe<'_> {
                     match session.as_mut() {
                         Some(s) => {
                             s.push_frame(&frame);
-                            while s.frames_ready() >= a.batch as i64 {
-                                for f in s.play(a.batch) {
+                            while s.frames_ready() >= batch as i64 {
+                                for f in s.play(batch) {
                                     tx.send(f.rgb)
                                         .map_err(|_| anyhow!("encoder writer stopped"))?;
                                 }
@@ -1123,7 +1130,7 @@ impl RunningPipe<'_> {
                 if let Some(s) = session.as_mut() {
                     s.finish_input();
                     while s.frames_ready() > 0 {
-                        for f in s.play(a.batch) {
+                        for f in s.play(batch) {
                             tx.send(f.rgb)
                                 .map_err(|_| anyhow!("encoder writer stopped"))?;
                         }
@@ -1552,7 +1559,7 @@ fn wizard(input_opt: Option<PathBuf>, output_opt: Option<PathBuf>) -> Result<()>
             size: None,
             crf: 18,
             threads: None,
-            batch: 8,
+            batch: None,
             bypass: false,
             automate: None,
             record: None,
