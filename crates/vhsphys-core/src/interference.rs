@@ -58,6 +58,12 @@ const RF_PICKUP_LIMIT: f64 = 0.45;
 /// A dimmer's ring is gone (e^-10) after this many time constants; later events are not summed.
 const DIMMER_WINDOW_TAUS: f64 = 10.0;
 
+/// Finding the time at which the mains' angle reaches a value (`angle_time_s`): how many times the bracket may double outwards,
+/// how many refinements are allowed, and how close the angle must come (relative to its own size, a few rounding errors of it).
+const ANGLE_BRACKET_STEPS: usize = 64;
+const ANGLE_ITERATIONS: usize = 100;
+const ANGLE_TOLERANCE: f64 = 4.0 * f64::EPSILON;
+
 /// The tones of the radio are evaluated by rotating phasors, set again from the absolute sample index at every multiple of this
 /// many RF samples. Each rotation rounds by a few 1e-16, so within a block a phasor stays within about 1e-12 of its amplitude
 /// of the exact value (closer than the direct formula itself gets once its argument is large), and because the anchors are
@@ -194,14 +200,15 @@ pub fn radio_envelope(m: RadioMod, depth: f64, t_s: f64, seed: u64) -> f64 {
 /// `E_eff * (2 pi f / c) * loop_area * |H(f)| / head_signal_v`, with `E_eff` the shielded field and
 /// `|H| = 1 / sqrt(1 + (f / preamp_lpf_hz)^4)`.
 pub fn radio_carrier_ratio(r: &RadioParams, shielding_db: f64, c: &Coupling) -> f64 {
-    carrier_ratio(r.field_vpm, r, shielding_db, c)
+    carrier_ratio(r.field_vpm, r.freq_hz, shielding_db, c)
 }
 
-/// `radio_carrier_ratio` for a field other than the knob's: the one the lane gives at the time.
-fn carrier_ratio(field_vpm: f64, r: &RadioParams, shielding_db: f64, c: &Coupling) -> f64 {
+/// `radio_carrier_ratio` for a field and a carrier frequency other than the knob's: the ones the lanes give at the time. The
+/// frequency enters twice, in the loop's pickup (proportional to it) and in the roll-off of the head amplifier.
+fn carrier_ratio(field_vpm: f64, freq_hz: f64, shielding_db: f64, c: &Coupling) -> f64 {
     let e_eff = shielded_vpm(field_vpm, shielding_db);
-    let preamp = 1.0 / (1.0 + (r.freq_hz / c.preamp_lpf_hz).powi(4)).sqrt();
-    e_eff * (TAU * r.freq_hz / C_LIGHT) * c.rf_loop_area_m2 * preamp / c.head_signal_v
+    let preamp = 1.0 / (1.0 + (freq_hz / c.preamp_lpf_hz).powi(4)).sqrt();
+    e_eff * (TAU * freq_hz / C_LIGHT) * c.rf_loop_area_m2 * preamp / c.head_signal_v
 }
 
 /// The partials of the programme. The amplitudes are a geometric series, normalised to sum to 1 so the programme never exceeds 1.
@@ -231,7 +238,13 @@ fn sum_sines(parts: &[Partial], t_s: f64) -> f64 {
 /// The mains as a unit-rms waveform: `(sin th + MAINS_H3 sin 3 th + MAINS_H5 sin 5 th) / sqrt((1 + H3^2 + H5^2) / 2)`
 /// with `th = 2 pi f t + phase`.
 pub fn mains_waveform(t_s: f64, freq_hz: f64, phase: f64) -> f64 {
-    let s = (TAU * freq_hz * t_s + phase).sin();
+    mains_waveform_at_angle(TAU * freq_hz * t_s + phase)
+}
+
+/// `mains_waveform` at the phase angle `th` itself, rad. A mains frequency that moves has no `2 pi f t`: its angle is the
+/// integral of the frequency, which `InterferenceParams::mains_angle_at` gives.
+pub fn mains_waveform_at_angle(th: f64) -> f64 {
+    let s = th.sin();
     // the harmonics from the fundamental by the multiple-angle identities (exact): one transcendental call instead of three
     let s3 = s * s * s;
     let sin3 = 3.0 * s - 4.0 * s3;
@@ -246,7 +259,12 @@ fn mains_rms_norm() -> f64 {
 
 /// Time derivative of `mains_waveform`, per second.
 pub fn mains_waveform_derivative(t_s: f64, freq_hz: f64, phase: f64) -> f64 {
-    let th = TAU * freq_hz * t_s + phase;
+    mains_waveform_derivative_at_angle(TAU * freq_hz * t_s + phase, freq_hz)
+}
+
+/// `mains_waveform_derivative` at the phase angle `th`, rad, while the mains runs at `freq_hz` (the rate at which the angle
+/// advances is `2 pi freq_hz`, the frequency at that moment when a lane moves it).
+pub fn mains_waveform_derivative_at_angle(th: f64, freq_hz: f64) -> f64 {
     TAU * freq_hz * (th.cos() + 3.0 * MAINS_H3 * (3.0 * th).cos() + 5.0 * MAINS_H5 * (5.0 * th).cos()) / mains_rms_norm()
 }
 
@@ -263,7 +281,8 @@ pub fn dimmer_ring(t_s: f64, mains: &MainsParams, ring_hz: f64, tau_s: f64) -> f
 }
 
 /// `dimmer_ring` of a whole parameter set: the same, except that while a lane moves the firing angle each half cycle fires at the
-/// angle its own zero crossing has.
+/// angle its own zero crossing has, and while a lane moves the mains frequency the zero crossings and the firings are where the
+/// mains' angle passes them.
 fn dimmer_ring_of(t_s: f64, p: &InterferenceParams, ring_hz: f64, tau_s: f64) -> f64 {
     match DimmerEvents::of(p) {
         Some(events) => ring_sum(&events, t_s, ring_hz, tau_s),
@@ -295,6 +314,10 @@ fn ring_sum(events: &DimmerEvents, t_s: f64, ring_hz: f64, tau_s: f64) -> f64 {
 /// With a lane on the firing angle the angle is not one number: half cycle `k` takes the angle the lane gives at its own zero
 /// crossing, `k / (2 f) - phase / (2 pi f)`, and fires that long after it. Every firing then lies inside its own half cycle
 /// (the angle never reaches 180 degrees), which is what bounds the events to look at.
+///
+/// With a lane on the mains frequency the closed forms above do not hold: the zero crossings are where the mains' angle
+/// (`mains_angle_at`, the integral of the frequency) passes `k pi`, and a firing `angle/180` of a half cycle later is where it
+/// passes `(k + angle/180) pi`. Each time is found from the angle, which grows with time as long as the frequency is positive.
 struct DimmerEvents<'a> {
     freq_hz: f64,
     /// The knob's angle over 180 degrees; 0 with a lane, so that `index_at` then counts zero crossings.
@@ -304,6 +327,8 @@ struct DimmerEvents<'a> {
     step: f64,
     /// The parameters whose lane gives each half cycle its angle.
     lane: Option<&'a InterferenceParams>,
+    /// The parameters whose lane moves the mains frequency, so that the times come from its angle.
+    mains_lane: Option<&'a InterferenceParams>,
 }
 
 impl<'a> DimmerEvents<'a> {
@@ -317,53 +342,69 @@ impl<'a> DimmerEvents<'a> {
             shift_s: mains.phase / (TAU * mains.freq_hz),
             step: mains.dimmer_angle_deg.to_radians().sin(),
             lane: None,
+            mains_lane: None,
         })
     }
 
-    /// The events of a parameter set: as `new` without a lane on the angle, one angle per half cycle with it (a lane switches the
-    /// dimmer on, however far down the knob stands).
+    /// The events of a parameter set: as `new` without a lane on the angle or the mains frequency, one angle per half cycle with
+    /// the first (a lane switches the dimmer on, however far down the knob stands), their times from the mains' angle with the
+    /// second.
     fn of(p: &'a InterferenceParams) -> Option<Self> {
-        if !has_dimmer_lane(p) {
+        let (angle_lane, mains_lane) = (has_dimmer_lane(p), has_mains_lane(p));
+        if !angle_lane && !mains_lane {
             return Self::new(&p.mains);
         }
         let mains = &p.mains;
-        if mains.freq_hz <= 0.0 {
+        if mains.freq_hz <= 0.0 || (!angle_lane && mains.dimmer_angle_deg <= 0.0) {
             return None;
         }
-        Some(Self { freq_hz: mains.freq_hz, fraction: 0.0, shift_s: mains.phase / (TAU * mains.freq_hz), step: 0.0, lane: Some(p) })
+        Some(Self {
+            freq_hz: mains.freq_hz,
+            fraction: if angle_lane { 0.0 } else { mains.dimmer_angle_deg / 180.0 },
+            shift_s: mains.phase / (TAU * mains.freq_hz),
+            step: if angle_lane { 0.0 } else { mains.dimmer_angle_deg.to_radians().sin() },
+            lane: angle_lane.then_some(p),
+            mains_lane: mains_lane.then_some(p),
+        })
     }
 
     /// Time at which event `k` fires and the height of its step.
     fn event(&self, k: i64) -> (f64, f64) {
         match self.lane {
-            None => (self.event_s(k), self.step),
+            None => (self.fire_s(k, self.fraction), self.step),
             Some(p) => {
                 let angle_deg = p.dimmer_angle_deg_at(self.crossing_s(k));
-                ((k as f64 + angle_deg / 180.0) / (2.0 * self.freq_hz) - self.shift_s, angle_deg.to_radians().sin())
+                (self.fire_s(k, angle_deg / 180.0), angle_deg.to_radians().sin())
             }
         }
     }
 
-    /// When event `k` fires, for the knob's angle.
-    fn event_s(&self, k: i64) -> f64 {
-        (k as f64 + self.fraction) / (2.0 * self.freq_hz) - self.shift_s
+    /// When half cycle `k` fires at `fraction` (its angle over 180 degrees) of the half cycle.
+    fn fire_s(&self, k: i64, fraction: f64) -> f64 {
+        match self.mains_lane {
+            None => (k as f64 + fraction) / (2.0 * self.freq_hz) - self.shift_s,
+            Some(p) => angle_time_s(p, (k as f64 + fraction) * PI),
+        }
     }
 
     /// Time of the zero crossing that half cycle `k` starts at.
     fn crossing_s(&self, k: i64) -> f64 {
-        k as f64 / (2.0 * self.freq_hz) - self.shift_s
+        match self.mains_lane {
+            None => k as f64 / (2.0 * self.freq_hz) - self.shift_s,
+            Some(p) => angle_time_s(p, k as f64 * PI),
+        }
     }
 
     /// When event `k` fires, whichever angle it has.
     fn fired_s(&self, k: i64) -> f64 {
-        match self.lane {
-            None => self.event_s(k),
-            Some(_) => self.event(k).0,
-        }
+        self.event(k).0
     }
 
     fn index_at(&self, t_s: f64) -> f64 {
-        (t_s + self.shift_s) * 2.0 * self.freq_hz - self.fraction
+        match self.mains_lane {
+            None => (t_s + self.shift_s) * 2.0 * self.freq_hz - self.fraction,
+            Some(p) => p.mains_angle_at(t_s) / PI - self.fraction,
+        }
     }
 
     /// The oldest event that can have fired at or after `t_s`. With a lane an event fires up to one half cycle after its zero
@@ -379,6 +420,67 @@ impl<'a> DimmerEvents<'a> {
 /// Whether a lane moves the dimmer's firing angle.
 fn has_dimmer_lane(p: &InterferenceParams) -> bool {
     p.lanes.as_deref().is_some_and(|l| l.dimmer_angle_deg.is_some())
+}
+
+/// Whether a lane moves the mains frequency.
+fn has_mains_lane(p: &InterferenceParams) -> bool {
+    p.lanes.as_deref().is_some_and(|l| l.mains_hz.is_some())
+}
+
+/// Whether a lane moves the radio carrier's frequency.
+fn has_radio_freq_lane(p: &InterferenceParams) -> bool {
+    p.lanes.as_deref().is_some_and(|l| l.radio_freq_mhz.is_some())
+}
+
+/// The time at which the mains' angle (`mains_angle_at`) reaches `target`, rad. The angle grows with time while the frequency is
+/// positive, so the root is bracketed by stepping out from where the knob's frequency alone would put it, then found by Newton's
+/// method (the rate of the angle is `2 pi` times the frequency) with a bisection wherever a step would leave the bracket, such as
+/// at a corner of the lane.
+fn angle_time_s(p: &InterferenceParams, target: f64) -> f64 {
+    let f0 = p.mains.freq_hz;
+    let angle = |t: f64| p.mains_angle_at(t);
+    let guess = (target - p.mains.phase) / (TAU * f0);
+    // the first step out is half a cycle; each further one doubles it
+    let half_cycle_s = 0.5 / f0;
+    let (mut lo, mut hi) = (guess, guess);
+    let mut reach = half_cycle_s;
+    for _ in 0..ANGLE_BRACKET_STEPS {
+        if angle(lo) <= target {
+            break;
+        }
+        lo -= reach;
+        reach *= 2.0;
+    }
+    reach = half_cycle_s;
+    for _ in 0..ANGLE_BRACKET_STEPS {
+        if angle(hi) >= target {
+            break;
+        }
+        hi += reach;
+        reach *= 2.0;
+    }
+    let tolerance = ANGLE_TOLERANCE * target.abs().max(1.0);
+    let mut t = guess.clamp(lo, hi);
+    for _ in 0..ANGLE_ITERATIONS {
+        let error = angle(t) - target;
+        if error.abs() <= tolerance || hi - lo <= f64::EPSILON * t.abs().max(half_cycle_s) {
+            break;
+        }
+        if error > 0.0 {
+            hi = t;
+        } else {
+            lo = t;
+        }
+        let rate = TAU * p.mains_hz_at(t);
+        let newton = t - error / rate;
+        let next = if rate > 0.0 && newton > lo && newton < hi { newton } else { 0.5 * (lo + hi) };
+        // no further progress: the angle is as close as rounding lets it get
+        if next == t {
+            break;
+        }
+        t = next;
+    }
+    t
 }
 
 /// The RF sample ranges inside `[g_lo, g_hi]` on which `dimmer_ring` can be other than zero: a window of `DIMMER_WINDOW_TAUS * tau_s`
@@ -505,7 +607,8 @@ pub fn head_signal_gain(p: &InterferenceParams, t_s: f64) -> f64 {
 ///
 /// A function of the absolute index only: calling it on consecutive pieces equals one call on the whole.
 pub fn rf_pickup_add(p: &InterferenceParams, g0: i64, buf: &mut [f32], a_nom: f64) {
-    if p.radio_on() && p.radio.freq_hz < RF_PICKUP_LIMIT * FS_RF {
+    // a lane on the carrier's frequency is checked against the limit at every sample instead
+    if p.radio_on() && (has_radio_freq_lane(p) || p.radio.freq_hz < RF_PICKUP_LIMIT * FS_RF) {
         add_radio_carrier(p, g0, buf, a_nom);
     }
     if p.dimmer_on() && !buf.is_empty() {
@@ -547,7 +650,7 @@ pub fn video_line_terms(p: &InterferenceParams, base: f64, gain: &mut [f32], add
         let rectified = am.as_mut().map_or(0.0, |am| am.vpm2(g));
         let mut ire = c.video_ire_per_vpm2 * (pulse + rectified);
         if p.ground_on() {
-            let hum = mains_waveform(t, p.mains.freq_hz, p.mains.phase);
+            let hum = mains_waveform_at_angle(p.mains_angle_at(t));
             let hum_ire = ground_hum_ire(p, t);
             ire += hum_ire * c.clamp_residual * hum;
             *gn = (c.ground_gain_per_ire * hum_ire * hum) as f32;
@@ -565,14 +668,15 @@ pub fn video_line_terms(p: &InterferenceParams, base: f64, gain: &mut [f32], add
 /// * phone: `video_ire_per_vpm2 * E_eff^2 * (phone_envelope - phone_mean_envelope)` with `E_eff` the shielded field at the distance
 ///   `distance_m * approach_scale(approach_s, t)`;
 /// * AM radio (square-law detection of the envelope): `video_ire_per_vpm2 * E_eff^2 * (radio_envelope^2 - 1)`;
-/// * ground loop, what the clamp leaves: `ground_loop_mv * 1e-3 * ground_to_video * clamp_residual / VOLTS_PER_IRE * mains_waveform(t, mains.freq_hz, mains.phase)`;
+/// * ground loop, what the clamp leaves: `ground_loop_mv * 1e-3 * ground_to_video * clamp_residual / VOLTS_PER_IRE * mains_waveform(t, mains.freq_hz, mains.phase)`,
+///   the waveform at `mains_angle_at(t)` while a lane moves the mains frequency;
 /// * dimmer: `dimmer_video_ire * dimmer_ring(t, mains, dimmer_ring_hz, dimmer_ring_tau_s)`.
 pub fn video_add_ire(p: &InterferenceParams, g: i64) -> f32 {
     let t = rf_time(g);
     let c = &p.coupling;
     let mut ire = c.video_ire_per_vpm2 * (phone_pulse_vpm2(p, t) + am_rectified_vpm2(p, t));
     if p.ground_on() {
-        ire += ground_hum_ire(p, t) * c.clamp_residual * mains_waveform(t, p.mains.freq_hz, p.mains.phase);
+        ire += ground_hum_ire(p, t) * c.clamp_residual * mains_waveform_at_angle(p.mains_angle_at(t));
     }
     if p.dimmer_on() {
         ire += c.dimmer_video_ire * dimmer_ring_of(t, p, c.dimmer_ring_hz, c.dimmer_ring_tau_s);
@@ -588,7 +692,7 @@ pub fn video_gain(p: &InterferenceParams, g: i64) -> f32 {
         return 0.0;
     }
     let t = rf_time(g);
-    let hum = mains_waveform(t, p.mains.freq_hz, p.mains.phase);
+    let hum = mains_waveform_at_angle(p.mains_angle_at(t));
     (p.coupling.ground_gain_per_ire * ground_hum_ire(p, t) * hum) as f32
 }
 
@@ -601,15 +705,14 @@ pub fn video_gain(p: &InterferenceParams, g: i64) -> f32 {
 ///   `dimmer_audio_fs * dimmer_ring(t, mains, dimmer_audio_hz, dimmer_audio_tau_s)`.
 pub fn audio_add(p: &InterferenceParams, start: i64, rate: f64, pre_eq: &mut [f64], post_eq: &mut [f64]) {
     let c = &p.coupling;
-    let m = &p.mains;
     for (i, (pre, post)) in pre_eq.iter_mut().zip(post_eq.iter_mut()).enumerate() {
         let t = (start + i as i64) as f64 / rate;
         *pre += c.audio_fs_per_vpm2 * (phone_pulse_vpm2(p, t) + am_rectified_vpm2(p, t));
         if p.stray_on() {
-            *pre += c.head_emf_v_per_ut_hz / TAU * p.stray_field_ut_at(t) * mains_waveform_derivative(t, m.freq_hz, m.phase) / c.audio_head_ref_v;
+            *pre += c.head_emf_v_per_ut_hz / TAU * p.stray_field_ut_at(t) * mains_waveform_derivative_at_angle(p.mains_angle_at(t), p.mains_hz_at(t)) / c.audio_head_ref_v;
         }
         if p.ground_on() {
-            *post += p.ground_loop_mv_at(t) * 1.0e-3 * c.ground_to_audio * mains_waveform(t, m.freq_hz, m.phase);
+            *post += p.ground_loop_mv_at(t) * 1.0e-3 * c.ground_to_audio * mains_waveform_at_angle(p.mains_angle_at(t));
         }
         if p.dimmer_on() {
             *post += c.dimmer_audio_fs * dimmer_ring_of(t, p, c.dimmer_audio_hz, c.dimmer_audio_tau_s);
@@ -660,34 +763,42 @@ fn ground_hum_ire(p: &InterferenceParams, t_s: f64) -> f64 {
 /// `amp * cos(2 pi f t + phi0)` for CW, `amp * (1 + depth * programme(t)) * cos(2 pi f t + phi0)` for AM,
 /// `amp * sum amp_k cos(2 pi (f + f_k) t + phi_k)` for SSB (each partial shifted up by the carrier, the carrier itself suppressed).
 ///
-/// The amplitude is one number for the buffer; while a lane moves the field or the shielding it is the one the lane gives at
-/// each sample.
+/// The amplitude is one number for the buffer; while a lane moves the field, the shielding or the carrier's frequency it is the
+/// one the lanes give at each sample (the frequency enters the pickup of the leads and the roll-off of the head amplifier, and
+/// nothing is carried once it passes `RF_PICKUP_LIMIT`). A lane on the frequency also turns the carrier, and the sidebands of a
+/// single-sideband programme with it, by the cycles it has added (the integral of the lane), so the phase stays continuous.
 fn add_radio_carrier(p: &InterferenceParams, g0: i64, buf: &mut [f32], a_nom: f64) {
     let r = &p.radio;
     let phi0 = TAU * hash_unit(p.seed, STREAM_CARRIER, 0);
     let carrier = ToneBank::new([r.freq_hz], [phi0], [1.0], 1);
-    if radio_level_moves(p) {
+    let turned_by = has_radio_freq_lane(p).then_some(p);
+    if radio_level_moves(p) || turned_by.is_some() {
         let amp = |g: i64| {
             let t = rf_time(g);
-            a_nom * carrier_ratio(p.radio_field_vpm_at(t), r, p.shielding_db_at(t), &p.coupling)
+            let freq_hz = p.radio_freq_hz_at(t);
+            if freq_hz >= RF_PICKUP_LIMIT * FS_RF {
+                return 0.0;
+            }
+            a_nom * carrier_ratio(p.radio_field_vpm_at(t), freq_hz, p.shielding_db_at(t), &p.coupling)
         };
-        add_carrier_with(p, carrier, g0, buf, amp);
+        add_carrier_with(p, carrier, g0, buf, amp, turned_by);
     } else {
         let amp = a_nom * radio_carrier_ratio(r, p.shielding_db, &p.coupling);
-        add_carrier_with(p, carrier, g0, buf, |_| amp);
+        add_carrier_with(p, carrier, g0, buf, |_| amp, turned_by);
     }
 }
 
-/// `add_radio_carrier` for an amplitude `amp(g)` at global sample `g`.
-fn add_carrier_with(p: &InterferenceParams, carrier: ToneBank<1>, g0: i64, buf: &mut [f32], amp: impl Fn(i64) -> f64) {
+/// `add_radio_carrier` for an amplitude `amp(g)` at global sample `g`; `turned_by` holds the parameters whose lane on the
+/// carrier's frequency turns the phase, `None` without one.
+fn add_carrier_with(p: &InterferenceParams, carrier: ToneBank<1>, g0: i64, buf: &mut [f32], amp: impl Fn(i64) -> f64, turned_by: Option<&InterferenceParams>) {
     let r = &p.radio;
     match r.modulation {
-        RadioMod::Cw => add_rotating(&mut CwSignal(carrier), g0, buf, amp),
+        RadioMod::Cw => add_rotating(&mut CwSignal(carrier), g0, buf, amp, turned_by),
         RadioMod::Am => {
             let programme = programme_bank(&partials(p.seed), 0.0, 1);
-            add_rotating(&mut AmSignal { carrier, programme, depth: r.depth }, g0, buf, amp);
+            add_rotating(&mut AmSignal { carrier, programme, depth: r.depth }, g0, buf, amp, turned_by);
         }
-        RadioMod::Ssb => add_rotating(&mut SsbSignal(programme_bank(&partials(p.seed), r.freq_hz, 1)), g0, buf, amp),
+        RadioMod::Ssb => add_rotating(&mut SsbSignal(programme_bank(&partials(p.seed), r.freq_hz, 1)), g0, buf, amp, turned_by),
         RadioMod::Off => {}
     }
 }
@@ -700,7 +811,11 @@ fn radio_level_moves(p: &InterferenceParams) -> bool {
 /// Add `amp(g) * signal` over `buf`, `g0` being the global index of `buf[0]` and `g` the index of the sample. The phasors are set
 /// from the absolute index at every multiple of `PHASOR_BLOCK`, including the one before `g0`, and rotated from there: the value
 /// at a sample does not depend on where the buffer starts, so consecutive pieces equal the whole.
-fn add_rotating<S: Rotating>(signal: &mut S, g0: i64, buf: &mut [f32], amp: impl Fn(i64) -> f64) {
+///
+/// `turned_by` holds the parameters whose lane on the carrier's frequency adds `radio_extra_cycles_at(t)` cycles of phase by time
+/// `t`: every phasor is turned by that much at each sample, only the fraction of a cycle (the cycles themselves are huge, and
+/// the rest is a whole turn). `None` leaves the phasors as they rotate.
+fn add_rotating<S: Rotating>(signal: &mut S, g0: i64, buf: &mut [f32], amp: impl Fn(i64) -> f64, turned_by: Option<&InterferenceParams>) {
     let end = g0 + buf.len() as i64;
     let mut block = g0.div_euclid(PHASOR_BLOCK) * PHASOR_BLOCK;
     while block < end {
@@ -710,7 +825,14 @@ fn add_rotating<S: Rotating>(signal: &mut S, g0: i64, buf: &mut [f32], amp: impl
         }
         let (lo, hi) = (block.max(g0), (block + PHASOR_BLOCK).min(end));
         for (g, v) in (lo..hi).zip(&mut buf[(lo - g0) as usize..(hi - g0) as usize]) {
-            *v += (amp(g) * signal.value()) as f32;
+            let value = match turned_by {
+                None => signal.value(),
+                Some(p) => {
+                    let (sin, cos) = (TAU * p.radio_extra_cycles_at(rf_time(g)).fract()).sin_cos();
+                    signal.value_turned(cos, sin)
+                }
+            };
+            *v += (amp(g) * value) as f32;
             signal.advance();
         }
         block += PHASOR_BLOCK;
@@ -725,6 +847,8 @@ trait Rotating {
     fn advance(&mut self);
     /// The signal at the current sample.
     fn value(&self) -> f64;
+    /// The signal at the current sample with every phasor turned by the angle whose cosine and sine are given.
+    fn value_turned(&self, cos: f64, sin: f64) -> f64;
 }
 
 /// The plain carrier.
@@ -739,6 +863,9 @@ impl Rotating for CwSignal {
     }
     fn value(&self) -> f64 {
         self.0.re[0]
+    }
+    fn value_turned(&self, cos: f64, sin: f64) -> f64 {
+        self.0.re[0] * cos - self.0.im[0] * sin
     }
 }
 
@@ -761,6 +888,10 @@ impl Rotating for AmSignal {
     fn value(&self) -> f64 {
         (1.0 + self.depth * self.programme.sin_sum()) * self.carrier.re[0]
     }
+    // the programme is the envelope: it does not turn with the carrier
+    fn value_turned(&self, cos: f64, sin: f64) -> f64 {
+        (1.0 + self.depth * self.programme.sin_sum()) * (self.carrier.re[0] * cos - self.carrier.im[0] * sin)
+    }
 }
 
 /// The upper sideband: the partials shifted up by the carrier, no carrier.
@@ -775,6 +906,9 @@ impl Rotating for SsbSignal {
     }
     fn value(&self) -> f64 {
         self.0.cos_sum()
+    }
+    fn value_turned(&self, cos: f64, sin: f64) -> f64 {
+        self.0.cos_sum() * cos - self.0.sin_sum() * sin
     }
 }
 

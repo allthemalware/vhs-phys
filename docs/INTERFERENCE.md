@@ -107,9 +107,10 @@ seconds from four times its distance to its distance.
 
 ## Lanes: the outside world over time
 
-Six of the knobs can move while the clip plays, as keyframe tracks of an automation schedule: `phone_distance_cm`,
-`radio_field_vpm`, `shielding_db`, `ground_loop_mv`, `stray_field_ut` and `dimmer_angle_deg`. A track is an offset
-added to the knob of the same name, in the units of its condition key (cm, V/m, dB, mV, uT, degrees), with its
+Eight of the knobs can move while the clip plays, as keyframe tracks of an automation schedule: `phone_distance_cm`,
+`radio_field_vpm`, `shielding_db`, `ground_loop_mv`, `stray_field_ut`, `dimmer_angle_deg`, `mains_hz` and
+`radio_freq_mhz`. A track is an offset added to the knob of the same name, in the units of its condition key (cm, V/m, dB,
+mV, uT, degrees, Hz, MHz), with its
 keyframes in input frames counted from the start of the programme. A lane at zero changes nothing, and a schedule
 without these tracks leaves the output bit for bit as it was.
 
@@ -127,6 +128,18 @@ without these tracks leaves the output bit for bit as it was.
   crossing has. The firing time `(k + angle / 180) / (2 f) - phase / (2 pi f)`, the height of the step (`sin(angle)`) and the
   windows in which the ring is evaluated all follow that angle, so a half cycle that began before a change keeps firing at
   the old angle for a few milliseconds after the change.
+* **Frequencies.** A lane on a frequency moves the frequency, and the phase follows as the *integral* of the frequency, never
+  as `2 pi f(t) t`: the latter would jump by `2 pi t` times the step the moment the lane stepped. The mains' angle is
+  `2 pi f t + phase` plus `2 pi` times the cycles the `mains_hz` lane has added (the integral of the track, exact for every
+  curve), and the hum, its derivative (which the head's pickup of the stray field follows, with the rate `2 pi f(t)` at that
+  moment), the stray field across the tube and the dimmer all read the one angle, so they never part company. The dimmer's
+  zero crossings are where that angle passes `k pi` and a half cycle fires where it has gone on `angle / 180` of a half
+  cycle further, found by inverting the angle (it grows with time as long as the frequency is positive). The radio carrier
+  rotates as ever at the knob's frequency and is turned by `2 pi` times the cycles the `radio_freq_mhz` lane has added, and
+  the sidebands of a single-sideband programme go with it (the envelope of an AM programme is baseband and stays where it
+  is). The frequency also enters the pickup of the leads and the roll-off of the head amplifier, so the amplitude follows
+  the lane, and above `RF_PICKUP_LIMIT` (0.45 of the RF sample rate) the head carries nothing, as for the knob. A constant
+  lane gives what the knob moved by the same offset gives. The supply hum of the deck's own electronics is not moved.
 * **Sessions.** The schedule reaches these lanes through `Session::set_automation`. In a chain of decks they go with the
   last generation, the deck and the television that are watched, as the head magnet does. The command-line tool gives the
   sound of every generation the same lanes, at the frame rate of the standard.

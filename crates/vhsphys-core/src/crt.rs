@@ -13,7 +13,7 @@
 use super::consts::{ACTIVE_H, ACTIVE_START, ACTIVE_W, BB_PER_LINE, FH, LINES};
 use crate::dsp::sample_cubic;
 use rayon::prelude::*;
-use super::interference::{approach_scale, dipole_field, electron_momentum, mains_waveform, E_CHARGE};
+use super::interference::{approach_scale, dipole_field, electron_momentum, mains_waveform_at_angle, E_CHARGE};
 use crate::interference_params::*;
 use super::video::{decode_ideal, row_to_line, ycc_to_rgb, Baseband, Frame};
 
@@ -112,13 +112,14 @@ pub fn magnet_field_t(p: &InterferenceParams, point: [f64; 3], t_s: f64) -> [f64
 }
 
 /// Uniform stray field across the tube at time `t_s`, tesla: `stray_field_ut * 1e-6 * mains_waveform(t, f, phase)`
-/// along `(cos a, sin a)` with `a = stray_angle_deg`, `[bx, by, 0]`.
+/// along `(cos a, sin a)` with `a = stray_angle_deg`, `[bx, by, 0]`. The waveform is read at the mains' phase angle, which a
+/// lane on the mains frequency moves as the integral of the frequency.
 pub fn stray_field_t(p: &InterferenceParams, t_s: f64) -> [f64; 3] {
     if !p.stray_on() {
         return [0.0; 3];
     }
     let m = &p.mains;
-    let b = p.stray_field_ut_at(t_s) * 1.0e-6 * mains_waveform(t_s, m.freq_hz, m.phase);
+    let b = p.stray_field_ut_at(t_s) * 1.0e-6 * mains_waveform_at_angle(p.mains_angle_at(t_s));
     let (sin, cos) = m.stray_angle_deg.to_radians().sin_cos();
     [b * cos, b * sin, 0.0]
 }
