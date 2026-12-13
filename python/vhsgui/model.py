@@ -197,6 +197,11 @@ AUTOMATABLE_KEYS: tuple[str, ...] = (
     "crt_magnet_angle_deg",
     "head_magnet_cm",
     "iris_stops",
+    "camera_temperature_c",
+    "camera_beam_ratio",
+    "camera_blooming",
+    "tension_error",
+    "head_clog",
 )
 # The curve from a lane point to the next, as the engine's automation reads it.
 LANE_INTERPOLATIONS = ("hold", "linear", "smooth", "cosine")

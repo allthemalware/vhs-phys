@@ -1166,6 +1166,16 @@ class MainWindow(QMainWindow):
         self._lane_specs["iris_stops"] = FieldSpec(
             "iris_stops", "Iris", IRIS_GROUP, "float", *IRIS_STOPS_RANGE, IRIS_STEP, "stops", IRIS_HELP
         )
+        # the tube's operating point: look fields, like the iris
+        for key, text, span, step, unit, help_text in (
+            ("camera_temperature_c", "Tube temperature", CAMERA_TEMPERATURE_RANGE, CAMERA_TEMPERATURE_STEP, "°C",
+             CAMERA_TEMPERATURE_HELP),
+            ("camera_beam_ratio", "Beam current", CAMERA_BEAM_RATIO_RANGE, CAMERA_BEAM_RATIO_STEP, "x white",
+             CAMERA_BEAM_RATIO_HELP),
+            ("camera_blooming", "Blooming", CAMERA_BLOOMING_RANGE, CAMERA_BLOOMING_STEP, "", CAMERA_BLOOMING_HELP),
+        ):
+            if key in AUTOMATABLE_KEYS:
+                self._lane_specs[key] = FieldSpec(key, text, IRIS_GROUP, "float", *span, step, unit, help_text)
         self._float_labels: dict[str, QLabel] = {}  # the labels of the knobs that can have a lane
         self._look_knobs: dict[str, QDoubleSpinBox] = {}  # the look fields that can have a lane
         self._spins: dict[str, QDoubleSpinBox] = {}
@@ -1809,6 +1819,15 @@ class MainWindow(QMainWindow):
             DEFAULT_CAMERA_BLOOMING,
             CAMERA_BLOOMING_HELP,
         )
+        for key, label, spin in (
+            ("camera_temperature_c", camera_temperature_label, self.camera_temperature_spin),
+            ("camera_beam_ratio", camera_beam_ratio_label, self.camera_beam_ratio_spin),
+            ("camera_blooming", camera_blooming_label, self.camera_blooming_spin),
+        ):
+            if key in AUTOMATABLE_KEYS:
+                self._look_knobs[key] = spin
+                self._float_labels[key] = label
+                self._add_lane_menu(key, label, spin)
         self.camera_cold_start_check = QCheckBox("Cold start")
         self.camera_cold_start_check.setObjectName("field_camera_cold_start")
         self.camera_cold_start_check.setToolTip(CAMERA_COLD_START_HELP)

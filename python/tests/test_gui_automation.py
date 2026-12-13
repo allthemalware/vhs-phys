@@ -180,6 +180,14 @@ def test_only_automatable_knobs_get_a_lane(window):
     assert window.lane_keys() == ()
 
 
+def test_every_automatable_knob_can_have_a_lane(window):
+    for key in AUTOMATABLE_KEYS:
+        window.add_lane(key)
+    assert window.lane_keys() == AUTOMATABLE_KEYS
+    assert set(window.look().automation) == set(AUTOMATABLE_KEYS)
+    backend.automation_schedule(window.look())
+
+
 def test_a_lane_on_a_magnet_pins_its_knob_in_the_look(window):
     window.add_lane("head_magnet_cm")
     assert isinstance(window.look().condition["head_magnet_cm"], float)
