@@ -13,6 +13,7 @@ import shutil
 import signal
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import tomllib
@@ -21,8 +22,10 @@ from pathlib import Path
 from typing import Any
 
 from vhsgui.model import (
+    AUTOMATABLE_KEYS,
     DEFAULT_STANDARD,
     FRAME_RATES,
+    LANE_INTERPOLATIONS,
     LEAD_FRAMES,
     LOG_CHARS,
     PREVIEW_MAX_SIZE,
@@ -45,6 +48,7 @@ from vhsgui.model import (
     DEFAULT_RF_RATE,
     IRIS_STOPS_RANGE,
     MAX_GENERATIONS,
+    LanePoint,
     RF_RATES,
     SIGNALS,
     STANDARDS,
@@ -73,6 +77,12 @@ DEFAULT_AUDIO = "process"  # the core's default, so no flag is needed
 DEFAULT_CAMERA_TUBE = "off"  # no pickup tube is simulated, so no camera flag is needed
 EVEN = 2  # video encoders need even frame dimensions
 ASPECT_EPSILON = 1e-9  # guards the floor of sizes that are exact in theory but not in floats
+AUTOMATION_FILE = "automation.json"  # the schedule written beside the look file given to --config
+AUTOMATION_TEMP_PREFIX = "vhsgui-automation-"  # the schedule's name when there is no look file
+# The engine names some tracks differently from the knobs that drive them.
+ENGINE_TRACK_NAMES = {"tracking_error_um": "tracking_offset_um"}
+# The engine reads these as magnet positions, so a lane is an offset on the knob's current value.
+MAGNET_KEYS = frozenset({"crt_magnet_z_cm", "crt_magnet_cm", "crt_magnet_angle_deg", "head_magnet_cm"})
 
 READ_CHUNK = 65536  # bytes asked of a pipe per read
 PROGRESS_WINDOW = 400  # characters of recent stderr searched for a progress update
@@ -495,11 +505,97 @@ def merge_config(look: Look) -> str:
     return "\n".join(lines) + "\n" if lines else ""
 
 
+def _is_number(value: Any) -> bool:
+    return isinstance(value, (int, float)) and not isinstance(value, bool)
+
+
+def _check_lane(key: str, points: Sequence[LanePoint]) -> None:
+    """Refuses a lane the engine cannot read. Non-finite numbers are refused here, since TOML
+    would write them as `nan` or `inf` and they would not make a usable schedule."""
+    if key not in AUTOMATABLE_KEYS:
+        raise GuiError(f"'{key}' cannot be automated")
+    if not points:
+        raise GuiError(f"The lane on '{key}' has no points")
+    for point in points:
+        if not math.isfinite(point.frame) or not math.isfinite(point.value):
+            raise GuiError(f"The lane on '{key}' has a point that is not a finite number")
+        if point.interp not in LANE_INTERPOLATIONS:
+            raise GuiError(f"The lane on '{key}' has an unknown curve '{point.interp}'")
+
+
+def _lane_base(look: Look, key: str) -> float:
+    """The value a magnet lane rides on: the knob as the look sets it."""
+    if key not in look.condition:
+        raise GuiError(f"The lane on '{key}' needs that knob set in the look")
+    return float(look.condition[key])
+
+
+def automation_schedule(look: Look) -> dict[str, Any]:
+    """The JSON document `vhsphys run --automate` reads, one track per lane."""
+    tracks: dict[str, Any] = {}
+    for key, points in look.automation.items():
+        _check_lane(key, points)
+        base = _lane_base(look, key) if key in MAGNET_KEYS else 0.0
+        keyframes = []
+        for point in points:
+            value = point.value + base if key in MAGNET_KEYS else point.value
+            keyframes.append({"frame": float(point.frame), "value": float(value), "interp": point.interp})
+        tracks[ENGINE_TRACK_NAMES.get(key, key)] = {"keyframes": keyframes}
+    return {"tracks": tracks}
+
+
+def _write_schedule(look: Look, config_path: Path | str | None) -> Path:
+    """Writes the schedule beside the look file, or to a new file in the temporary folder."""
+    text = json.dumps(automation_schedule(look), indent=2, allow_nan=False)
+    try:
+        if config_path is None:
+            fd, name = tempfile.mkstemp(prefix=AUTOMATION_TEMP_PREFIX, suffix=".json")
+            with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                handle.write(text)
+            return Path(name)
+        path = Path(config_path).parent / AUTOMATION_FILE
+        path.write_text(text, encoding="utf-8")
+        return path
+    except OSError as err:
+        raise GuiError(f"Cannot write the lanes: {err}") from None
+
+
+def _lanes_table(look: Look) -> dict[str, Any]:
+    return {
+        key: [{"frame": float(p.frame), "value": float(p.value), "interp": p.interp} for p in points]
+        for key, points in look.automation.items()
+    }
+
+
+def _load_lanes(raw: Any) -> dict[str, tuple[LanePoint, ...]]:
+    if not isinstance(raw, dict):
+        raise GuiError("Look file: automation must be a table of lanes")
+    lanes: dict[str, tuple[LanePoint, ...]] = {}
+    for key, rows in raw.items():
+        if not isinstance(rows, list):
+            raise GuiError(f"Look file: the lane on '{key}' must be a list of points")
+        points = []
+        for row in rows:
+            if (
+                not isinstance(row, dict)
+                or not _is_number(row.get("frame"))
+                or not _is_number(row.get("value"))
+                or not isinstance(row.get("interp"), str)
+            ):
+                raise GuiError(f"Look file: a point of the lane on '{key}' needs frame, value and interp")
+            points.append(LanePoint(float(row["frame"]), float(row["value"]), row["interp"]))
+        _check_lane(key, points)
+        lanes[key] = tuple(points)
+    return lanes
+
+
 def save_look(look: Look) -> str:
     """A look file: the `[look]` table of the GUI followed by the core config derived from it.
 
     The core ignores the unknown `[look]` table, so the file works as `--config` too."""
     config = merge_config(look)  # validates the advanced text and the signal first
+    for key, points in look.automation.items():
+        _check_lane(key, points)  # a file the loader would refuse is never written
     fields = {
         "preset": look.preset,
         "seed": look.seed,
@@ -523,6 +619,9 @@ def save_look(look: Look) -> str:
         "camera_beam_off_s": float(look.camera_beam_off_s),
         "advanced": look.advanced,
     }
+    if look.automation:
+        # An inline table keeps the lanes inside `[look]`, so the core config that follows cannot end up in them.
+        fields["automation"] = _lanes_table(look)
     lines = ["[look]"] + [f"{key} = {_toml_value(value)}" for key, value in fields.items()]
     text = "\n".join(lines) + "\n"
     if config:
@@ -627,7 +726,9 @@ def load_look(text: str) -> Look:
         if not isinstance(value, (int, float, bool, str)):
             raise GuiError(f"Look file: condition value '{key}' must be a number, a bool or a string")
         condition[key] = value
+    automation = _load_lanes(section.get("automation", {}))
     return Look(
+        automation=automation,
         preset=preset,
         seed=seed,
         condition=condition,
@@ -707,6 +808,8 @@ def run_args(binary: Path | str, req: RunRequest, config_path: Path | str | None
             args += ["--camera-beam-off", repr(float(req.look.camera_beam_off_s))]
     if config_path is not None:
         args += ["--config", str(config_path)]
+    if req.look.automation:
+        args += ["--automate", str(_write_schedule(req.look, config_path))]
     frame, seconds = snap_start(req.start, req.look.standard)
     if frame > 0:
         args += ["--start", _micros(seconds)]
