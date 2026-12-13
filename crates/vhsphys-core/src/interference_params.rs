@@ -7,9 +7,20 @@
 //! picks up, which depends on the particular equipment; its values are engineering estimates,
 //! tagged `[est]`, meant to be tuned against real equipment.
 //!
-//! Frozen contract: the field names, types, defaults and the `*_on()` helpers are fixed.
+//! Frozen contract: the field names, types, defaults and the `*_on()` helpers are fixed, as are
+//! [`InterferenceLanes`] and the `*_at` accessors: every use of a knob that a lane can move reads
+//! it through its accessor at the time of the sample, line or track it computes.
+
+use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
+
+use crate::automation::{AutomationSchedule, AutomationTrack};
+
+/// Nearest a lane may bring the phone, m: the knob's own lower end.
+pub const LANE_MIN_PHONE_DISTANCE_M: f64 = 0.02;
+/// Latest firing angle a lane may give the dimmer, degrees: the knob's own upper end.
+pub const LANE_MAX_DIMMER_ANGLE_DEG: f64 = 170.0;
 
 /// A transmitting mobile phone near the equipment.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -286,6 +297,60 @@ pub struct InterferenceParams {
     pub crt: CrtParams,
     pub head_magnet: HeadMagnet,
     pub coupling: Coupling,
+    /// Offsets that move with time, from the automation schedule (`None` = the values above hold
+    /// for the whole run). Never read from or written to a configuration file.
+    #[serde(skip)]
+    pub lanes: Option<Arc<InterferenceLanes>>,
+}
+
+/// Offsets of the outside world that move with time, each added to the knob it names. A lane is a
+/// keyframe track in input frames (absolute, as every automation track) in the units of the
+/// condition key of the same name: cm, V/m, dB, mV, uT, degrees. A missing lane adds nothing.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct InterferenceLanes {
+    /// Input frames per second: the RF time `t` of a sample is at frame position `t * frame_rate`.
+    pub frame_rate: f64,
+    pub phone_distance_cm: Option<AutomationTrack>,
+    pub radio_field_vpm: Option<AutomationTrack>,
+    pub shielding_db: Option<AutomationTrack>,
+    pub ground_loop_mv: Option<AutomationTrack>,
+    pub stray_field_ut: Option<AutomationTrack>,
+    pub dimmer_angle_deg: Option<AutomationTrack>,
+}
+
+impl InterferenceLanes {
+    /// The lanes a schedule holds under the condition keys (`phone_distance_cm`, `radio_field_vpm`,
+    /// `shielding_db`, `ground_loop_mv`, `stray_field_ut`, `dimmer_angle_deg`), or `None` when it
+    /// holds none of them. `frame_rate` is the input's frames per second (`consts::FRAME_RATE`).
+    pub fn from_schedule(schedule: &AutomationSchedule, frame_rate: f64) -> Option<Self> {
+        let track = |name: &str| schedule.get_track(name).filter(|t| !t.is_empty()).cloned();
+        let lanes = Self {
+            frame_rate,
+            phone_distance_cm: track("phone_distance_cm"),
+            radio_field_vpm: track("radio_field_vpm"),
+            shielding_db: track("shielding_db"),
+            ground_loop_mv: track("ground_loop_mv"),
+            stray_field_ut: track("stray_field_ut"),
+            dimmer_angle_deg: track("dimmer_angle_deg"),
+        };
+        (!lanes.is_empty()).then_some(lanes)
+    }
+
+    /// No lane is set: such a set changes nothing and is dropped.
+    pub fn is_empty(&self) -> bool {
+        self.phone_distance_cm.is_none()
+            && self.radio_field_vpm.is_none()
+            && self.shielding_db.is_none()
+            && self.ground_loop_mv.is_none()
+            && self.stray_field_ut.is_none()
+            && self.dimmer_angle_deg.is_none()
+    }
+}
+
+/// The value of `lane` at RF time `t_s`, or `None` without a lane.
+fn lane_at(lanes: &Option<Arc<InterferenceLanes>>, pick: impl Fn(&InterferenceLanes) -> &Option<AutomationTrack>, t_s: f64) -> Option<f64> {
+    let l = lanes.as_deref()?;
+    pick(l).as_ref()?.value_at(t_s * l.frame_rate)
 }
 
 impl Default for InterferenceParams {
@@ -300,25 +365,78 @@ impl Default for InterferenceParams {
             crt: CrtParams::default(),
             head_magnet: HeadMagnet::default(),
             coupling: Coupling::default(),
+            lanes: None,
         }
     }
 }
 
 impl InterferenceParams {
-    pub fn phone_on(&self) -> bool {
-        self.phone.mode != PhoneMode::Off && self.phone.distance_m > 0.0
+    /// Whether a lane is set for the knob `pick` selects.
+    fn has_lane(&self, pick: impl Fn(&InterferenceLanes) -> &Option<AutomationTrack>) -> bool {
+        self.lanes.as_deref().is_some_and(|l| pick(l).is_some())
     }
+
+    /// Phone distance at RF time `t_s`, m, before the approach scales it: the knob plus its lane
+    /// (`distance_m + cm / 100`), never nearer than [`LANE_MIN_PHONE_DISTANCE_M`] while a lane is set.
+    pub fn phone_distance_m_at(&self, t_s: f64) -> f64 {
+        match lane_at(&self.lanes, |l| &l.phone_distance_cm, t_s) {
+            Some(cm) => (self.phone.distance_m + cm / 100.0).max(LANE_MIN_PHONE_DISTANCE_M),
+            None => self.phone.distance_m,
+        }
+    }
+    /// Radio field at RF time `t_s`, V/m: `field_vpm + lane`, at least 0.
+    pub fn radio_field_vpm_at(&self, t_s: f64) -> f64 {
+        match lane_at(&self.lanes, |l| &l.radio_field_vpm, t_s) {
+            Some(d) => (self.radio.field_vpm + d).max(0.0),
+            None => self.radio.field_vpm,
+        }
+    }
+    /// Shielding at RF time `t_s`, dB: `shielding_db + lane`, at least 0.
+    pub fn shielding_db_at(&self, t_s: f64) -> f64 {
+        match lane_at(&self.lanes, |l| &l.shielding_db, t_s) {
+            Some(d) => (self.shielding_db + d).max(0.0),
+            None => self.shielding_db,
+        }
+    }
+    /// Ground-loop voltage at RF time `t_s`, mV: `ground_loop_mv + lane`, at least 0.
+    pub fn ground_loop_mv_at(&self, t_s: f64) -> f64 {
+        match lane_at(&self.lanes, |l| &l.ground_loop_mv, t_s) {
+            Some(d) => (self.mains.ground_loop_mv + d).max(0.0),
+            None => self.mains.ground_loop_mv,
+        }
+    }
+    /// Stray mains field at RF time `t_s`, uT: `stray_field_ut + lane`, at least 0.
+    pub fn stray_field_ut_at(&self, t_s: f64) -> f64 {
+        match lane_at(&self.lanes, |l| &l.stray_field_ut, t_s) {
+            Some(d) => (self.mains.stray_field_ut + d).max(0.0),
+            None => self.mains.stray_field_ut,
+        }
+    }
+    /// Dimmer firing angle at RF time `t_s`, degrees: `dimmer_angle_deg + lane`, from 0 to
+    /// [`LANE_MAX_DIMMER_ANGLE_DEG`]. A half cycle fires at the angle its own zero crossing has.
+    pub fn dimmer_angle_deg_at(&self, t_s: f64) -> f64 {
+        match lane_at(&self.lanes, |l| &l.dimmer_angle_deg, t_s) {
+            Some(d) => (self.mains.dimmer_angle_deg + d).clamp(0.0, LANE_MAX_DIMMER_ANGLE_DEG),
+            None => self.mains.dimmer_angle_deg,
+        }
+    }
+
+    /// The phone is on when its mode is not off and its distance or a lane on it is set.
+    pub fn phone_on(&self) -> bool {
+        self.phone.mode != PhoneMode::Off && (self.phone.distance_m > 0.0 || self.has_lane(|l| &l.phone_distance_cm))
+    }
+    /// A lane on the field switches the radio on whatever the knob says, as long as a modulation is chosen.
     pub fn radio_on(&self) -> bool {
-        self.radio.modulation != RadioMod::Off && self.radio.field_vpm > 0.0
+        self.radio.modulation != RadioMod::Off && (self.radio.field_vpm > 0.0 || self.has_lane(|l| &l.radio_field_vpm))
     }
     pub fn ground_on(&self) -> bool {
-        self.mains.ground_loop_mv > 0.0
+        self.mains.ground_loop_mv > 0.0 || self.has_lane(|l| &l.ground_loop_mv)
     }
     pub fn stray_on(&self) -> bool {
-        self.mains.stray_field_ut > 0.0
+        self.mains.stray_field_ut > 0.0 || self.has_lane(|l| &l.stray_field_ut)
     }
     pub fn dimmer_on(&self) -> bool {
-        self.mains.dimmer_angle_deg > 0.0
+        self.mains.dimmer_angle_deg > 0.0 || self.has_lane(|l| &l.dimmer_angle_deg)
     }
     pub fn crt_magnet_on(&self) -> bool {
         self.crt.magnet.kind != MagnetKind::Absent

@@ -10,7 +10,10 @@
 //!
 //! The tracking, head and iris tracks are offsets added to the configured values (um, degrees or stops;
 //! `head_gain` multiplies the configured gain), so a track at zero changes nothing. The three `crt_magnet_*`
-//! tracks (degrees, cm, cm) are absolute positions that replace the configured ones.
+//! tracks (degrees, cm, cm) are absolute positions that replace the configured ones. The outside-world
+//! tracks (`phone_distance_cm`, `radio_field_vpm`, `shielding_db`, `ground_loop_mv`, `stray_field_ut`,
+//! `dimmer_angle_deg`) are offsets in the units of the condition key of the same name
+//! (`interference_params::InterferenceLanes`).
 
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -34,6 +37,13 @@ const PARAMETERS: &[(&str, &[&str])] = &[
     ("crt_magnet_angle_deg", &["crt_magnet_angle", "magnet_angle"]),
     ("crt_magnet_cm", &["crt_magnet_distance", "magnet_distance", "crt_magnet_dist"]),
     ("crt_magnet_z_cm", &["crt_magnet_z", "magnet_z"]),
+    // the outside world, each an offset added to the condition key of the same name
+    ("phone_distance_cm", &[]),
+    ("radio_field_vpm", &[]),
+    ("shielding_db", &[]),
+    ("ground_loop_mv", &[]),
+    ("stray_field_ut", &[]),
+    ("dimmer_angle_deg", &[]),
 ];
 
 /// The canonical name for a canonical name or an alias, or `None` when the engine reads no such parameter.
