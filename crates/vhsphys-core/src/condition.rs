@@ -328,12 +328,14 @@ impl Condition {
         t.creases_per_m = 0.01 + 0.25 * self.tape_stretch + 0.15 * tape_af * self.tape_storage;
         t.crease_lift_um = 0.6 + 0.8 * self.tape_stretch;
         t.rough_um = 0.01 + 0.04 * tape_af;
-        t.edge_top_um = 0.6 * self.tape_stretch + 1.5 * (-self.tension_error).max(0.0);
-        t.edge_bottom_um = 0.3 * self.tape_stretch + 0.4 * self.tension_error.abs();
+        let tension = tension_terms(self.tension_error, self.tape_stretch, deck_af);
+        t.edge_top_um = tension.edge_top_um;
+        t.edge_bottom_um = tension.edge_bottom_um;
         t.edge_lines = 5.0;
 
         // ---------------- heads ----------------
         let clog_head = (seed % 2) as usize;
+        let mut clog_before = (0.0, 1.0);
         for (k, h) in p.heads.iter_mut().enumerate() {
             h.h0_um = 0.36 + 0.25 * self.head_wear + 0.03 * g().abs();
             h.extra_spacing_um = 0.06 * self.head_wear;
@@ -350,22 +352,31 @@ impl Condition {
             h.q_freq_hz = 4.8e6 * carrier_scale * (1.0 + 0.04 * deck_af * g());
             h.q_gain_db = 7.0 + 1.5 * deck_af * g();
             if k == clog_head {
-                h.extra_spacing_um += 0.7 * self.head_clog;
-                h.gain *= 1.0 - 0.5 * self.head_clog;
+                clog_before = (h.extra_spacing_um, h.gain);
+                (h.extra_spacing_um, h.gain) = clog_terms(self.head_clog, h.extra_spacing_um, h.gain);
             }
         }
+        p.transport_knobs = Some(TransportKnobs {
+            tension_error: self.tension_error,
+            tape_stretch: self.tape_stretch,
+            deck_af,
+            head_clog: self.head_clog,
+            clog_head,
+            clog_spacing_um: clog_before.0,
+            clog_gain: clog_before.1,
+        });
 
         // ---------------- mechanics ----------------
         let wear = self.drum_wear;
         let m = &mut p.mech;
         m.drum_ns = 12.0 + 120.0 * wear + 40.0 * deck_af;
-        m.tension_ns = 15.0 + 60.0 * self.tension_error.abs() + 30.0 * deck_af;
+        m.tension_ns = tension.tension_ns;
         m.stick_ns = 6.0 + 30.0 * (0.5 * self.deck_humidity + 0.5 * deck_af);
         m.slow_us = 0.15 + 1.0 * deck_af + 0.5 * self.tape_stretch;
         m.line_ns = 3.0 + 15.0 * deck_af + 10.0 * self.head_wear;
         m.head_step_us = 0.05 + 0.4 * self.head_wear;
-        m.flag_us = 0.8 * (-self.tension_error).max(0.0) + 0.5 * self.tape_stretch;
-        m.switch_us = 0.3 + 0.8 * self.tape_stretch + 0.5 * self.tension_error.abs();
+        m.flag_us = tension.flag_us;
+        m.switch_us = tension.switch_us;
 
         // ---------------- tracking ----------------
         let tr = &mut p.tracking;
@@ -414,6 +425,89 @@ impl Condition {
         p.record.sub_emphasis = SubEmphasisParams::for_speed(self.tape_speed);
         p.deck.sub_deemphasis = SubEmphasisParams::for_speed(self.tape_speed);
         p
+    }
+}
+
+/// Lowest and highest tension error a lane may give: the knob's own range.
+pub const TENSION_ERROR_RANGE: (f64, f64) = (-1.0, 1.0);
+/// Lowest and highest clog a lane may give: the knob's own range.
+pub const HEAD_CLOG_RANGE: (f64, f64) = (0.0, 1.0);
+
+/// The parameters that follow the tension error (negative = too slack, positive = too tight).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct TensionTerms {
+    pub edge_top_um: f64,
+    pub edge_bottom_um: f64,
+    pub tension_ns: f64,
+    pub flag_us: f64,
+    pub switch_us: f64,
+}
+
+/// The tape-edge lift, tension jitter, flagging and switching skew of a tension error, for a tape
+/// stretched by `tape_stretch` in a deck aged by `deck_af` (the condition's ageing figure).
+pub fn tension_terms(tension_error: f64, tape_stretch: f64, deck_af: f64) -> TensionTerms {
+    TensionTerms {
+        edge_top_um: 0.6 * tape_stretch + 1.5 * (-tension_error).max(0.0),
+        edge_bottom_um: 0.3 * tape_stretch + 0.4 * tension_error.abs(),
+        tension_ns: 15.0 + 60.0 * tension_error.abs() + 30.0 * deck_af,
+        flag_us: 0.8 * (-tension_error).max(0.0) + 0.5 * tape_stretch,
+        switch_us: 0.3 + 0.8 * tape_stretch + 0.5 * tension_error.abs(),
+    }
+}
+
+/// The clogged head's extra spacing (um) and gain at clog level `head_clog`, from its values
+/// before the clog.
+pub fn clog_terms(head_clog: f64, spacing_before_um: f64, gain_before: f64) -> (f64, f64) {
+    (spacing_before_um + 0.7 * head_clog, gain_before * (1.0 - 0.5 * head_clog))
+}
+
+/// The condition's tension and clog knobs and what their terms were added to, so a lane can move
+/// them per track: a term moves as the knob plus the lane gives it, and whatever was configured on
+/// top of the condition (an advanced setting) stays on top. With a lane of zero every value is
+/// the configured one, bit for bit; with a constant lane it is the value the knob moved by the
+/// lane gives.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct TransportKnobs {
+    pub tension_error: f64,
+    pub tape_stretch: f64,
+    pub deck_af: f64,
+    pub head_clog: f64,
+    /// Which head the clog sits on (0 or 1).
+    pub clog_head: usize,
+    /// The clogged head's extra spacing (um) and gain before the clog.
+    pub clog_spacing_um: f64,
+    pub clog_gain: f64,
+}
+
+impl TransportKnobs {
+    /// The tension terms with the tension error moved by `lane` (kept in [`TENSION_ERROR_RANGE`]),
+    /// given the terms the parameters hold. A lane of zero returns `configured` itself.
+    pub fn tension_moved(&self, configured: &TensionTerms, lane: f64) -> TensionTerms {
+        if lane == 0.0 {
+            return *configured;
+        }
+        let at_knob = tension_terms(self.tension_error, self.tape_stretch, self.deck_af);
+        let moved_error = (self.tension_error + lane).clamp(TENSION_ERROR_RANGE.0, TENSION_ERROR_RANGE.1);
+        let moved = tension_terms(moved_error, self.tape_stretch, self.deck_af);
+        TensionTerms {
+            edge_top_um: moved.edge_top_um + (configured.edge_top_um - at_knob.edge_top_um),
+            edge_bottom_um: moved.edge_bottom_um + (configured.edge_bottom_um - at_knob.edge_bottom_um),
+            tension_ns: moved.tension_ns + (configured.tension_ns - at_knob.tension_ns),
+            flag_us: moved.flag_us + (configured.flag_us - at_knob.flag_us),
+            switch_us: moved.switch_us + (configured.switch_us - at_knob.switch_us),
+        }
+    }
+
+    /// The clogged head's (extra spacing, gain) with the clog moved by `lane` (kept in
+    /// [`HEAD_CLOG_RANGE`]), given the values the head's parameters hold. A lane of zero returns them.
+    pub fn clog_moved(&self, configured_spacing_um: f64, configured_gain: f64, lane: f64) -> (f64, f64) {
+        if lane == 0.0 {
+            return (configured_spacing_um, configured_gain);
+        }
+        let (s0, g0) = clog_terms(self.head_clog, self.clog_spacing_um, self.clog_gain);
+        let moved_clog = (self.head_clog + lane).clamp(HEAD_CLOG_RANGE.0, HEAD_CLOG_RANGE.1);
+        let (s1, g1) = clog_terms(moved_clog, self.clog_spacing_um, self.clog_gain);
+        (s1 + (configured_spacing_um - s0), g1 + (configured_gain - g0))
     }
 }
 

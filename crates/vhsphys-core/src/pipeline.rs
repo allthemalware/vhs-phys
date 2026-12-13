@@ -11,6 +11,7 @@
 
 use serde::{Deserialize, Serialize};
 use crate::automation::AutomationSchedule;
+use super::condition::TransportKnobs;
 use super::audio::AudioParams;
 use super::camera::{CameraParams, CameraTube};
 use super::composite::CompositeParams;
@@ -128,6 +129,10 @@ pub struct Params {
     pub audio: AudioParams,
     /// Fields and signals from outside the circuit (off by default).
     pub interference: InterferenceParams,
+    /// The condition's tension and clog knobs, kept so a lane can move them per track
+    /// (`None` when the parameters did not come from a condition: the knobs are then taken as 0).
+    #[serde(skip)]
+    pub transport_knobs: Option<TransportKnobs>,
 }
 
 impl Default for Params {
@@ -149,6 +154,7 @@ impl Default for Params {
             composite: CompositeParams::default(),
             audio: AudioParams::default(),
             interference: InterferenceParams::default(),
+            transport_knobs: None,
         }
     }
 }

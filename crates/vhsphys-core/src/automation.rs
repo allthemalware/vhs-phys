@@ -48,6 +48,9 @@ const PARAMETERS: &[(&str, &[&str])] = &[
     ("camera_temperature_c", &[]),
     ("camera_beam_ratio", &[]),
     ("camera_blooming", &[]),
+    // transport and heads, each an offset added to the condition key of the same name, per track
+    ("tension_error", &[]),
+    ("head_clog", &[]),
 ];
 
 /// The canonical name for a canonical name or an alias, or `None` when the engine reads no such parameter.
