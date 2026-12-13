@@ -25,6 +25,10 @@ pub const STRIDE: usize = 16;
 /// lands between two samples.
 const TAPER: f32 = 0.25;
 
+/// Samples kept between the untapered middle of a pulse window and the start of the taper, so that rounding can never
+/// put a sample counted as untapered into the taper. The middle skips the taper's arithmetic and gives the same sum.
+const FLAT_MARGIN: i32 = 2;
+
 #[derive(Clone)]
 pub struct Controls {
     /// Timebase displacement of the tape signal, RF samples (positive = later).
@@ -96,12 +100,29 @@ pub fn render_pulses(
             let r_f = r as f32;
             let inv_taper = 1.0 / (TAPER * r_f);
             let first = (lo - tc_i) as i32;
-            for (j, sample) in out[lo as usize..=hi as usize].iter_mut().enumerate() {
-                let x = (first + j as i32) as f32 - tc_frac;
-                // weight 1 inside (1 - TAPER) r, falling smoothly to 0 at r: u clamps to 1 inside
-                let u = ((r_f - x.abs()) * inv_taper).clamp(0.0, 1.0);
-                *sample += c / (h2 + x * x) * (u * u * (3.0 - 2.0 * u));
+            let window = &mut out[lo as usize..=hi as usize];
+            // Sample offsets k from the whole-sample centre whose weight is exactly 1: |x| <= |k| + 1 stays
+            // FLAT_MARGIN samples inside the taper, so u clamps to 1 and the weight u u (3 - 2 u) is 1.0.
+            let flat = ((1.0 - TAPER) * r_f) as i32 - FLAT_MARGIN;
+            let last = first + window.len() as i32 - 1;
+            let a = (-flat).clamp(first, last + 1);
+            let b = (flat + 1).clamp(a, last + 1);
+            let (left, rest) = window.split_at_mut((a - first) as usize);
+            let (middle, right) = rest.split_at_mut((b - a) as usize);
+            let tapered = |part: &mut [f32], k0: i32| {
+                for (j, sample) in part.iter_mut().enumerate() {
+                    let x = (k0 + j as i32) as f32 - tc_frac;
+                    // weight 1 inside (1 - TAPER) r, falling smoothly to 0 at r: u clamps to 1 inside
+                    let u = ((r_f - x.abs()) * inv_taper).clamp(0.0, 1.0);
+                    *sample += c / (h2 + x * x) * (u * u * (3.0 - 2.0 * u));
+                }
+            };
+            tapered(left, first);
+            for (j, sample) in middle.iter_mut().enumerate() {
+                let x = (a + j as i32) as f32 - tc_frac;
+                *sample += c / (h2 + x * x);
             }
+            tapered(right, b);
         }
     }
 }

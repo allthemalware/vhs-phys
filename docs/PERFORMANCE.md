@@ -67,6 +67,21 @@ nothing more.
 - A batch runs as one graph of tasks (record a track, play back its RF, run the deck over a segment, decode and scan a frame), each started as soon as its inputs exist, so no worker waits at a stage boundary; the source frames are encoded in parallel and the command line tool writes its output on a thread of its own. Larger batches help with more threads: at 16 threads `--batch 24` is about 12 % faster than a batch of 8, and 16 about 9 %; at 8 threads (the i3) 8, 16 and 24 run at the same speed. So the default batch is one frame per worker thread, at least 8 and at most 24; each frame more in a batch holds about 8 MB.
 - The deck and the record stage take their signal through all their steps a few lines at a time, every filter and the discriminator carrying their state from piece to piece, so the working buffers stay in the cache.
 - Independent filters share one pass over the signal; the luma FIR computes several outputs side by side; the pulse sum runs over a slice; the colour-under carrier comes from a table by column; line and column counters replace a division per sample.
+- The pulse sum skips the taper's arithmetic over the middle three quarters of each window, where the weight is exactly 1, so the sum is the same to the bit: the own-track and neighbour pulses fell from 17.9 to 16.6 ms per field on one thread of the i3-14100F, a render of 240 frames on 8 threads about 1 % (17.44 to 17.63 fps and 16.52 to 16.74 fps in two runs). The division in each term is what is left.
+
+## Automation lanes
+
+A run without lanes reads none: each stage checks once whether a lane is set. With lanes, measured on the i3-14100F, 8 threads, 240 frames of a 754x480 clip, one run each (the run-to-run spread is about 3 %):
+
+| preset, lane | without | with |
+|---|---:|---:|
+| `worn`, `mains_sag` and `mains_hz` | 17.0 fps | 16.7 fps |
+| `worn`, `mains_hz` | 16.8 fps | 16.6 fps |
+| `worn`, `ground_loop_mv` | 16.7 fps | 16.2 fps |
+| `dimmer`, `mains_hz` | 17.2 fps | 17.0 fps |
+| `ham-radio`, `radio_freq_mhz` | 17.0 fps | 13.5 fps |
+
+The radio frequency lane costs about a fifth: the carrier's phasors are turned at every RF sample by the cycles the lane has added, which takes the lane's integral and a sine and cosine per sample.
 
 ## What did not help
 
