@@ -726,6 +726,17 @@ after the dark settle and the cold offset, so a cold camera warms under the cap.
 the first frame with the beam on lands what built up. A negative or non-finite value of either counts as
 `0`, and a hand call of `set_beam_on` cancels a pending switch-on.
 
+**Lanes.** The schedule's `camera_temperature_c`, `camera_beam_ratio` and `camera_blooming` tracks are
+offsets added to the look's `temperature_c`, `beam_ratio` and `blooming`; before each pushed frame the
+session sets the sum with `CameraTube::set_operating_point`, so a change acts from that frame on. The tube
+keeps the charge on its targets, its lag, retention and warm-up state, and the black clamp and stripe
+alignment it was switched on with (so a tube that runs warmer shows it in its black); only the channels
+(beam current, dark current, beam bending, warm-up offset) and the photo-current tables are derived again.
+Before the first frame the tube is the one `seeded` builds with the values, bit for bit, and setting the
+values it has changes nothing. The sum is kept to beam ratio `0.05` or more, blooming `0` or more and
+temperature `-273.15` to `100` deg C, unless the look's own value lies outside that. A knob with no lane keeps
+the look's value. In a `Chain` only the first generation, the one fed with camera frames, reads the lanes.
+
 ## Known limits
 
 * Beam bending models electrostatic attraction from stored target potential toward elements above

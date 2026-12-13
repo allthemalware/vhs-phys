@@ -80,7 +80,28 @@ fn take_value<T>(value: Arc<T>) -> T {
 
 /// The schedule tracks that belong to the camera that shot the picture. In a dub only the first generation is fed
 /// with camera frames, so it is the only one that takes these from the schedule.
-pub const CAMERA_TRACKS: &[&str] = &["iris_stops"];
+pub const CAMERA_TRACKS: &[&str] = &["iris_stops", "camera_temperature_c", "camera_beam_ratio", "camera_blooming"];
+
+/// Faceplate temperatures a camera lane may take the tube to, deg C: from absolute zero, below which the dark-current
+/// law has no meaning, to the boiling point of water, past which a sealed tube is no longer the one the law was fitted
+/// to. A knob outside this range stays where it is: a lane never takes a value further out than the knob already is.
+const CAMERA_TEMPERATURE_RANGE_C: (f64, f64) = (-273.15, 100.0);
+
+/// Beam ratios a camera lane may take the tube to. The config takes any ratio above 0; the floor keeps a lane that
+/// overshoots from turning the beam off or reversing it (`CameraTube::set_beam_on` is the switch for that).
+const CAMERA_BEAM_RATIO_RANGE: (f64, f64) = (0.05, f64::MAX);
+
+/// Blooming strengths a camera lane may take the tube to: the config takes 0 or more.
+const CAMERA_BLOOMING_RANGE: (f64, f64) = (0.0, f64::MAX);
+
+/// A camera knob with its lane added, kept in `range`. A knob outside `range` widens it to itself, so a lane that
+/// is zero leaves the knob as it is.
+fn knob_with_lane(knob: f64, lane: Option<f64>, range: (f64, f64)) -> f64 {
+    match lane {
+        Some(offset) => (knob + offset).clamp(range.0.min(knob), range.1.max(knob)),
+        None => knob,
+    }
+}
 
 /// Smallest pulse half-width automation may leave a head with, micrometres: the half-width must stay positive,
 /// because a pulse of zero width divides by zero and a negative one is turned upside down.
@@ -565,9 +586,10 @@ pub struct Session {
     /// output frame to match a render of the whole clip.
     camera: Option<CameraTube>,
     /// Optional parameter automation schedule for time-varying curves. A session reads it in four places: `push`
-    /// takes the camera's `iris_stops`, `render_rf` the tracking and head tracks, `process` the picture tube's
-    /// `crt_magnet_*` tracks, and the outside world's tracks reach the head's pickup, the video stages and the tube as the
-    /// lanes of `params.interference`. A session in a `Chain` holds only the part of the schedule that belongs to it.
+    /// takes the camera's `iris_stops` and its tube's temperature, beam ratio and blooming, `render_rf` the tracking,
+    /// head and transport tracks, `process` the picture tube's `crt_magnet_*` tracks, and the outside world's tracks
+    /// reach the head's pickup, the video stages and the tube as the lanes of `params.interference`. A session in a
+    /// `Chain` holds only the part of the schedule that belongs to it.
     pub automation: Option<Arc<AutomationSchedule>>,
     frames: VecDeque<Arc<Baseband>>,
     pending_inputs: Vec<PendingInput>,
@@ -652,9 +674,31 @@ impl Session {
         }
     }
 
+    /// Move the camera tube's temperature, beam ratio and blooming to the look's values plus the lanes at this frame.
+    /// A knob with no lane keeps the look's value, and a session whose schedule has none of the three leaves the tube
+    /// alone.
+    fn update_camera_operating_point(&mut self) {
+        let Some(auto) = &self.automation else { return };
+        let frame = self.pushed as f64;
+        let temperature = auto.value_at("camera_temperature_c", frame);
+        let beam_ratio = auto.value_at("camera_beam_ratio", frame);
+        let blooming = auto.value_at("camera_blooming", frame);
+        if temperature.is_none() && beam_ratio.is_none() && blooming.is_none() {
+            return;
+        }
+        let Some(cam) = self.camera.as_mut() else { return };
+        let knobs = &self.params.camera;
+        cam.set_operating_point(
+            knob_with_lane(knobs.beam_ratio, beam_ratio, CAMERA_BEAM_RATIO_RANGE),
+            knob_with_lane(knobs.temperature_c, temperature, CAMERA_TEMPERATURE_RANGE_C),
+            knob_with_lane(knobs.blooming, blooming, CAMERA_BLOOMING_RANGE),
+        );
+    }
+
     /// Queue an input frame (must be ACTIVE_W x ACTIVE_H RGB).
     pub fn push(&mut self, f: &Frame) {
         self.update_camera_iris();
+        self.update_camera_operating_point();
         let bb = match self.camera.as_mut() {
             Some(camera) => camera.encode_baseband(f),
             None => {
@@ -670,9 +714,10 @@ impl Session {
     /// interlaced frame. With a camera tube on, `camera.encode_fields(f0, f1)` holds each
     /// picture over its own field interval so the scanned target integrates `f0` then `f1`
     /// without weaving. Without a camera tube, the fields are woven first and encoded as a
-    /// frame (`encode_frame(&weave_fields(f0, f1))`). Iris automation applies as for `push`.
+    /// frame (`encode_frame(&weave_fields(f0, f1))`). Camera automation applies as for `push`.
     pub fn push_fields(&mut self, f0: &Frame, f1: &Frame) {
         self.update_camera_iris();
+        self.update_camera_operating_point();
         let bb = match self.camera.as_mut() {
             Some(camera) => camera.encode_fields(f0, f1),
             None => {

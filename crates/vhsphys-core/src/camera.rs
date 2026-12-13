@@ -2161,10 +2161,35 @@ fn align_stripe(base: &CameraTube) -> (StripeAlignment, StripeDecoder) {
     (StripeAlignment { carrier_gain, floor, white }, decoder)
 }
 
+/// The three channels of the tube `params` describe at its operating point: the beam ratio and the
+/// faceplate temperature, the blooming as beam bending, the warm-up offset from the switch-on
+/// temperature, and for the stripe layout the one target in every slot. `None` without a tube.
+fn operating_channels(params: &CameraParams) -> Option<[TubeChannel; 3]> {
+    let mut channels = params.tube.channels_at(params.beam_ratio, params.temperature_c)?;
+    let bending = params.blooming.max(0.0);
+    let cold_offset_c = params.cold_start_c.map_or(0.0, |c| c - params.temperature_c);
+    for ch in &mut channels {
+        ch.bending = bending;
+        ch.cold_offset_c = cold_offset_c;
+    }
+    if params.layout == Layout::Stripe {
+        channels = [channels[STRIPE_SLOT]; 3];
+    }
+    Some(channels)
+}
+
 /// The pickup tubes of the camera with the charge and last-read time on every sub-element of
 /// their targets.
 #[derive(Clone)]
 pub struct CameraTube {
+    /// The settings the tube was built with, with the operating point as last set.
+    params: CameraParams,
+    /// Seed of the head amplifier's noise, kept to build the tube again.
+    seed: u64,
+    /// The iris setting in force, in stops.
+    iris_stops: f64,
+    /// Whether the tube is still as `seeded_geometry` left it: no frame read, no idle, no beam switched.
+    as_built: bool,
     layout: Layout,
     spectral: bool,
     taking: [[f64; 3]; 3],
@@ -2221,17 +2246,8 @@ impl CameraTube {
         seed: u64,
         geometry: &GeometrySpec,
     ) -> Option<Self> {
-        let mut channels = params.tube.channels_at(params.beam_ratio, params.temperature_c)?;
+        let channels = operating_channels(params)?;
         let materials = params.tube.materials()?;
-        let bending = params.blooming.max(0.0);
-        let cold_offset_c = params.cold_start_c.map_or(0.0, |c| c - params.temperature_c);
-        for ch in &mut channels {
-            ch.bending = bending;
-            ch.cold_offset_c = cold_offset_c;
-        }
-        if params.layout == Layout::Stripe {
-            channels = [channels[STRIPE_SLOT]; 3];
-        }
         let mut geom = *geometry;
         if params.layout == Layout::Stripe {
             geom.registration = [Registration::NONE; 3];
@@ -2391,6 +2407,10 @@ impl CameraTube {
         }
 
         let mut cam = Self {
+            params: params.clone(),
+            seed,
+            iris_stops: params.iris_stops,
+            as_built: true,
             layout: params.layout,
             spectral,
             taking,
@@ -2461,6 +2481,8 @@ impl CameraTube {
             cam.beam_on = false;
             cam.beam_on_at = Some(cam.frame + off_frames);
         }
+        // the switch-on sequence above is part of the build
+        cam.as_built = true;
         Some(cam)
     }
 
@@ -2536,6 +2558,9 @@ impl CameraTube {
 
     /// Switch the electron beam on or off, cancelling any pending switch-on from `beam_off_s`.
     pub fn set_beam_on(&mut self, on: bool) {
+        if self.beam_on != on || self.beam_on_at.is_some() {
+            self.as_built = false;
+        }
         self.beam_on = on;
         self.beam_on_at = None;
     }
@@ -2546,6 +2571,7 @@ impl CameraTube {
         if n <= 0 {
             return;
         }
+        self.as_built = false;
         let dt = n as f64 / FRAME_RATE;
         let active_slots: &[usize] = match self.layout {
             Layout::ThreeTube => &[0, 1, 2],
@@ -2687,8 +2713,45 @@ impl CameraTube {
     /// target, the lag, retention and warm-up state carry over. Set before the first frame, the
     /// tube is the one `seeded` builds with these values; setting the values it has changes nothing.
     pub fn set_operating_point(&mut self, beam_ratio: f64, temperature_c: f64, blooming: f64) {
-        let _ = (beam_ratio, temperature_c, blooming);
-        todo!("operating point lanes")
+        if (self.params.beam_ratio, self.params.temperature_c, self.params.blooming)
+            == (beam_ratio, temperature_c, blooming)
+        {
+            return;
+        }
+        let mut params = self.params.clone();
+        params.beam_ratio = beam_ratio;
+        params.temperature_c = temperature_c;
+        params.blooming = blooming;
+
+        if self.as_built {
+            // Nothing has been read, so the targets still hold the dark equilibrium and the
+            // electronics the black level and alignment of the switch-on these values would have
+            // had. Switching on again with them is the one way to get the same tube bit for bit.
+            if let Some(mut tube) = Self::seeded_geometry(&params, self.seed, &self.geom) {
+                tube.set_iris_stops(self.iris_stops);
+                *self = tube;
+            }
+            return;
+        }
+
+        // Once frames have been read the charge, lag, retention and warm-up state are the tube's
+        // history and stay. So do the black clamp, the settled dark column that an idle returns
+        // the target to and the stripe alignment: they were set at switch-on, so a tube that then
+        // runs warmer shows it in its black, as one that is warming up does.
+        let Some(channels) = operating_channels(&params) else {
+            return;
+        };
+        // the spot widths belong to the gun, so the beam weights, kernels and geometry scans, which
+        // are built from them alone, stand
+        debug_assert!(
+            channels.iter().zip(&self.channels).all(|(new, old)| {
+                new.sigma_v_lines == old.sigma_v_lines && new.sigma_h_s == old.sigma_h_s
+            }),
+            "the operating point moved a beam spot width"
+        );
+        self.channels = channels;
+        self.params = params;
+        self.refresh_photo();
     }
 
     /// Update the iris exposure setting for subsequent frames.
@@ -2697,6 +2760,12 @@ impl CameraTube {
         for (v, l) in self.linear_light.iter_mut().enumerate() {
             *l = oetf_inverse(v as f64 / 255.0) * exposure;
         }
+        self.iris_stops = iris_stops;
+        self.refresh_photo();
+    }
+
+    /// The photo current for each input level, from the channels and the light now in force.
+    fn refresh_photo(&mut self) {
         for k in 0..3 {
             for (v, p) in self.photo[k].iter_mut().enumerate() {
                 *p = photo_current(&self.channels[k], self.linear_light[v]);
@@ -2750,6 +2819,7 @@ impl CameraTube {
     where
         F: Fn(usize, usize, usize, f64) -> f64 + Sync + ?Sized,
     {
+        self.as_built = false;
         let frame = self.frame;
         let beam_on = self.beam_on;
         let channels = &self.channels;
