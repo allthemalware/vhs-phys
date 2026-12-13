@@ -133,6 +133,10 @@ pub struct Params {
     /// (`None` when the parameters did not come from a condition: the knobs are then taken as 0).
     #[serde(skip)]
     pub transport_knobs: Option<TransportKnobs>,
+    /// The condition's supply knobs, kept so a lane can move the mains sag and frequency
+    /// (`None` when the parameters did not come from a condition: the supply lanes then do nothing).
+    #[serde(skip)]
+    pub supply_knobs: Option<super::electronics::SupplyKnobs>,
 }
 
 impl Default for Params {
@@ -155,6 +159,7 @@ impl Default for Params {
             audio: AudioParams::default(),
             interference: InterferenceParams::default(),
             transport_knobs: None,
+            supply_knobs: None,
         }
     }
 }

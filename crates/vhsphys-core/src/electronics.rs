@@ -10,8 +10,10 @@
 
 use super::consts::*;
 use super::emphasis::SubDeemphasis;
+use crate::automation::{AutomationSchedule, AutomationTrack};
 use crate::dsp::*;
 use serde::{Deserialize, Serialize};
+use std::sync::Arc;
 
 /// Nominal discriminator delay assumed by the downstream scaling (samples).
 pub const DEMOD_DELAY_NOMINAL: f64 = 3.0 * RF_SCALE;
@@ -108,6 +110,81 @@ pub struct SupplyParams {
     pub smps_ire: f64,
     /// Random phase for the supply waveforms (derived from the seed).
     pub phase: f64,
+    /// Lanes on the mains sag and frequency (`None` = the values above hold for the whole run).
+    /// Never read from or written to a configuration file.
+    #[serde(skip)]
+    pub lanes: Option<Arc<SupplyLanes>>,
+}
+
+/// The condition's supply knobs: what `condition::supply` was given for this deck.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct SupplyKnobs {
+    pub c_ratio: f64,
+    pub esr_mult: f64,
+    pub mains_hz: f64,
+    pub mains_sag: f64,
+    pub smps: bool,
+}
+
+/// Lanes on the supply: offsets added to the mains sag (fraction) and the mains frequency (Hz),
+/// keyframe tracks in input frames, read at the time of each sample.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct SupplyLanes {
+    /// Input frames per second: the RF time `t` of a sample is at frame position `t * frame_rate`.
+    pub frame_rate: f64,
+    pub knobs: SupplyKnobs,
+    pub mains_sag: Option<AutomationTrack>,
+    pub mains_hz: Option<AutomationTrack>,
+}
+
+/// Lowest and highest mains sag a lane may give: the knob's own range.
+pub const MAINS_SAG_RANGE: (f64, f64) = (0.0, 0.2);
+
+impl SupplyLanes {
+    /// The lanes a schedule holds under `mains_sag` and `mains_hz` for a deck whose condition gave
+    /// `knobs`, or `None` when it holds neither.
+    pub fn from_schedule(knobs: SupplyKnobs, schedule: &AutomationSchedule, frame_rate: f64) -> Option<Self> {
+        let track = |name: &str| schedule.get_track(name).filter(|t| !t.is_empty()).cloned();
+        let lanes = Self { frame_rate, knobs, mains_sag: track("mains_sag"), mains_hz: track("mains_hz") };
+        (lanes.mains_sag.is_some() || lanes.mains_hz.is_some()).then_some(lanes)
+    }
+}
+
+impl SupplyParams {
+    /// The lane values (sag, Hz) at RF time `t_s`, or `None` without lanes.
+    fn lane_offsets(&self, t_s: f64) -> Option<(&SupplyLanes, f64, f64)> {
+        let l = self.lanes.as_deref()?;
+        let at = |track: &Option<AutomationTrack>| track.as_ref().and_then(|tr| tr.value_at(t_s * l.frame_rate)).unwrap_or(0.0);
+        Some((l, at(&l.mains_sag), at(&l.mains_hz)))
+    }
+
+    /// (hum, switch-mode ripple) at RF time `t_s`, IRE p-p: the supply the condition's knobs give
+    /// with the sag (kept in [`MAINS_SAG_RANGE`]) and the frequency moved by their lanes, plus
+    /// whatever was configured on top of the condition. Without lanes, `(hum_ire, smps_ire)` exactly.
+    pub fn ripple_ire_at(&self, t_s: f64) -> (f64, f64) {
+        let Some((l, d_sag, d_hz)) = self.lane_offsets(t_s) else {
+            return (self.hum_ire, self.smps_ire);
+        };
+        let k = &l.knobs;
+        let at_knob = super::condition::supply(k.c_ratio, k.esr_mult, k.mains_hz, k.mains_sag, k.smps);
+        let sag = (k.mains_sag + d_sag).clamp(MAINS_SAG_RANGE.0, MAINS_SAG_RANGE.1);
+        let moved = super::condition::supply(k.c_ratio, k.esr_mult, k.mains_hz + d_hz, sag, k.smps);
+        (moved.hum_ire + (self.hum_ire - at_knob.hum_ire), moved.smps_ire + (self.smps_ire - at_knob.smps_ire))
+    }
+
+    /// The angle of the 2 x mains ripple at RF time `t_s`, rad: `2 pi 2 mains_hz t + phase`, exactly
+    /// that without a frequency lane, plus `2 pi 2` times the cycles the lane has added (its integral
+    /// over time), so the ripple stays continuous.
+    pub fn hum_angle_at(&self, t_s: f64) -> f64 {
+        let w = 2.0 * std::f64::consts::PI * 2.0 * self.mains_hz * t_s + self.phase;
+        match self.lanes.as_deref() {
+            Some(l) => match &l.mains_hz {
+                Some(track) => w + 2.0 * std::f64::consts::PI * 2.0 * track.integral(0.0, t_s * l.frame_rate) / l.frame_rate,
+                None => w,
+            },
+            None => w,
+        }
+    }
 }
 
 impl Default for DeckParams {
@@ -1104,6 +1181,7 @@ mod tests {
                     smps_hz: 180_000.0,
                     smps_ire: 0.8,
                     phase: 0.3,
+                    lanes: None,
                 },
                 ..Default::default()
             },

@@ -46,6 +46,8 @@ const PARAMETERS: &[(&str, &[&str])] = &[
     ("dimmer_angle_deg", &[]),
     ("mains_hz", &[]),
     ("radio_freq_mhz", &[]),
+    // the playback deck's supply, an offset added to the condition key of the same name
+    ("mains_sag", &[]),
     // the camera tube, each an offset added to the look's value of the same name
     ("camera_temperature_c", &[]),
     ("camera_beam_ratio", &[]),

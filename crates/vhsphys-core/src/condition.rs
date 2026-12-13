@@ -388,6 +388,13 @@ impl Condition {
         // ---------------- playback deck electronics ----------------
         let d = &mut p.deck;
         let sup = supply(ecap.c_ratio, ecap.esr_mult, self.mains_hz, self.mains_sag, self.psu_smps);
+        p.supply_knobs = Some(super::electronics::SupplyKnobs {
+            c_ratio: ecap.c_ratio,
+            esr_mult: ecap.esr_mult,
+            mains_hz: self.mains_hz,
+            mains_sag: self.mains_sag,
+            smps: self.psu_smps,
+        });
         d.supply.hum_ire = sup.hum_ire;
         d.supply.smps_ire = sup.smps_ire;
         d.supply.smps_hz = 38_000.0;
