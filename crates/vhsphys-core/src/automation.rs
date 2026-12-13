@@ -44,6 +44,10 @@ const PARAMETERS: &[(&str, &[&str])] = &[
     ("ground_loop_mv", &[]),
     ("stray_field_ut", &[]),
     ("dimmer_angle_deg", &[]),
+    // the camera tube, each an offset added to the look's value of the same name
+    ("camera_temperature_c", &[]),
+    ("camera_beam_ratio", &[]),
+    ("camera_blooming", &[]),
 ];
 
 /// The canonical name for a canonical name or an alias, or `None` when the engine reads no such parameter.

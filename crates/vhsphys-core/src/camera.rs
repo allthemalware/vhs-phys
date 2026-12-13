@@ -2682,6 +2682,15 @@ impl CameraTube {
         }
     }
 
+    /// Move the tube's operating point for subsequent frames: the beam ratio, the faceplate
+    /// temperature (deg C) and the blooming knob, as `CameraParams` holds them. The charge on the
+    /// target, the lag, retention and warm-up state carry over. Set before the first frame, the
+    /// tube is the one `seeded` builds with these values; setting the values it has changes nothing.
+    pub fn set_operating_point(&mut self, beam_ratio: f64, temperature_c: f64, blooming: f64) {
+        let _ = (beam_ratio, temperature_c, blooming);
+        todo!("operating point lanes")
+    }
+
     /// Update the iris exposure setting for subsequent frames.
     pub fn set_iris_stops(&mut self, iris_stops: f64) {
         let exposure = iris_stops.exp2();
