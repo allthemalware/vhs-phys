@@ -92,7 +92,8 @@ fn setting_the_values_a_tube_has_changes_nothing() {
 #[test]
 fn a_change_between_frames_acts_from_the_next_frame_and_keeps_the_charge() {
     for (what, change) in moves() {
-        let c = base(Layout::ThreeTube);
+        // two stops over, so the target charges past the bending onset and the blooming knob shows
+        let c = CameraParams { iris_stops: 2.0, ..base(Layout::ThreeTube) };
         let mut moved = c.clone();
         change(&mut moved);
         let mut changed = CameraTube::seeded(&c, SEED).expect("a tube");
