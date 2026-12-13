@@ -445,7 +445,7 @@ impl Deck {
     }
 
     fn set_automation(&mut self, schedule: Option<Arc<AutomationSchedule>>) {
-        on_deck!(self, s => s.automation = schedule)
+        on_deck!(self, s => s.set_shared_automation(schedule))
     }
 
     /// Play back up to `max` frames as tagged chunks of the deck's own raster.

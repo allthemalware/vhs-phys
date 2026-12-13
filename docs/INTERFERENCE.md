@@ -105,6 +105,32 @@ Everything is a function of absolute time (`index / rate`), so a render from any
 previews equal the render. A phone or a magnet that comes closer does so from the start of the video: `approach_s`
 seconds from four times its distance to its distance.
 
+## Lanes: the outside world over time
+
+Six of the knobs can move while the clip plays, as keyframe tracks of an automation schedule: `phone_distance_cm`,
+`radio_field_vpm`, `shielding_db`, `ground_loop_mv`, `stray_field_ut` and `dimmer_angle_deg`. A track is an offset
+added to the knob of the same name, in the units of its condition key (cm, V/m, dB, mV, uT, degrees), with its
+keyframes in input frames counted from the start of the programme. A lane at zero changes nothing, and a schedule
+without these tracks leaves the output bit for bit as it was.
+
+* **Limits.** The sum is kept inside what the knob itself allows: the phone no nearer than
+  `LANE_MIN_PHONE_DISTANCE_M` (2 cm), the dimmer between 0 and `LANE_MAX_DIMMER_ANGLE_DEG` (170 degrees), and the radio
+  field, the shielding, the ground loop and the stray field no lower than zero. A lane on a source switches it on even when
+  its knob stands at zero (the phone and the radio still need a mode, as ever). The phone's approach scales whatever
+  distance the lane leaves.
+* **Evaluated at each sample.** The time `t` of a sample (the RF sample for the head's pickup and the picture, the audio
+  sample for the sound, the scan time of the line for the tube) is turned into a frame position `t * frame_rate`, and the
+  lane is read there. The phone's field and the shielded radio field are found again at every sample while a lane moves
+  them; with no lane they stay as they were, once per line. A constant lane therefore gives exactly what the knob moved by
+  the same offset gives, in the head's pickup, the picture, the sound and the tube.
+* **Dimmer.** The firing angle is not one number once its lane moves: each half cycle fires at the angle that its own zero
+  crossing has. The firing time `(k + angle / 180) / (2 f) - phase / (2 pi f)`, the height of the step (`sin(angle)`) and the
+  windows in which the ring is evaluated all follow that angle, so a half cycle that began before a change keeps firing at
+  the old angle for a few milliseconds after the change.
+* **Sessions.** The schedule reaches these lanes through `Session::set_automation`. In a chain of decks they go with the
+  last generation, the deck and the television that are watched, as the head magnet does. The command-line tool gives the
+  sound of every generation the same lanes, at the frame rate of the standard.
+
 ## The controls
 
 All are conditions (`[condition]` in a config file), off by default and in every older preset.

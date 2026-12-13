@@ -118,7 +118,7 @@ pub fn stray_field_t(p: &InterferenceParams, t_s: f64) -> [f64; 3] {
         return [0.0; 3];
     }
     let m = &p.mains;
-    let b = m.stray_field_ut * 1.0e-6 * mains_waveform(t_s, m.freq_hz, m.phase);
+    let b = p.stray_field_ut_at(t_s) * 1.0e-6 * mains_waveform(t_s, m.freq_hz, m.phase);
     let (sin, cos) = m.stray_angle_deg.to_radians().sin_cos();
     [b * cos, b * sin, 0.0]
 }

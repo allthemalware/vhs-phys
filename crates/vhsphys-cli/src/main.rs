@@ -16,11 +16,12 @@ use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::Instant;
+use vhsphys_core::automation::AutomationSchedule;
 use vhsphys_core::condition::Condition;
 use vhsphys_core::config;
 use vhsphys_core::consts::MAINS_HZ_DEFAULT;
 use vhsphys_core::frame::Frame;
-use vhsphys_core::interference_params::{MagnetKind, PhoneMode, RadioMod};
+use vhsphys_core::interference_params::{InterferenceLanes, MagnetKind, PhoneMode, RadioMod};
 use vhsphys_core::rack::{Rack, RackPlan, StageParams};
 use vhsphys_core::rf_rate::RfRate;
 use vhsphys_core::signal::Raster;
@@ -442,6 +443,9 @@ trait Engine {
     /// The parameters of every generation: preset, config text, then the `--set` overrides.
     fn generations(preset: &str, text: &str, seed: u64, count: usize, sets: &str) -> Result<Vec<Self::Params>, String>;
     fn chain(stages: Vec<Self::Params>, start: i64) -> Self::Chain;
+    /// Give every generation the outside world's lanes of the schedule, at this engine's frame rate, so that the sound
+    /// processors built from them move the phone, the radio, the mains and the dimmer as the picture does.
+    fn attach_lanes(stages: &mut [Self::Params], schedule: &AutomationSchedule);
     /// Encode a frame to the television signal and decode it again, with no tape and no deck.
     fn bypass(frame: &Frame) -> Frame;
     /// Play `channels` channels of the input's sound, from `t0` seconds, through the decks.
@@ -491,6 +495,13 @@ macro_rules! engine {
 
             fn chain(stages: Vec<Self::Params>, start: i64) -> Self::Chain {
                 $core::pipeline::Chain::with_start(stages, start)
+            }
+
+            fn attach_lanes(stages: &mut [Self::Params], schedule: &AutomationSchedule) {
+                let lanes = InterferenceLanes::from_schedule(schedule, $core::consts::FRAME_RATE).map(std::sync::Arc::new);
+                for p in stages {
+                    p.interference.lanes = lanes.clone();
+                }
             }
 
             fn bypass(frame: &Frame) -> Frame {
@@ -869,7 +880,12 @@ fn run_engine<E: Engine>(a: RunArgs, standard: TvStandard, rf_rate: RfRate, text
         Some(path) => Some(vhsphys_core::automation::AutomationSchedule::from_file(path).map_err(|e| anyhow::anyhow!("loading automation file '{}': {e}", path.display()))?),
         None => None,
     };
-    let stages = E::generations(&a.preset, text, a.seed, a.generations as usize, sets).map_err(anyhow::Error::msg)?;
+    let mut stages = E::generations(&a.preset, text, a.seed, a.generations as usize, sets).map_err(anyhow::Error::msg)?;
+    // The chain takes its own share of the schedule when it is set below, which replaces these lanes by the ones that belong to
+    // each generation's picture; the sound reads them from the params as they are here.
+    if let Some(schedule) = &automation {
+        E::attach_lanes(&mut stages, schedule);
+    }
 
     let sizes = sizes(&a)?;
     let (fps_num, fps_den) = E::FPS;
@@ -927,7 +943,16 @@ fn run_rack(a: RunArgs, plan: RackPlan) -> Result<()> {
         Some(path) => Some(vhsphys_core::automation::AutomationSchedule::from_file(path).map_err(|e| anyhow::anyhow!("loading automation file '{}': {e}", path.display()))?),
         None => None,
     };
-    let stage_params: Vec<StageParams> = plan.stages.iter().map(|s| s.params.clone()).collect();
+    let mut stage_params: Vec<StageParams> = plan.stages.iter().map(|s| s.params.clone()).collect();
+    // the sound of each generation moves with the schedule's outside-world lanes; the rack gives its decks their own
+    if let Some(schedule) = &automation {
+        for stage in stage_params.iter_mut() {
+            match stage {
+                StageParams::L525(p) => p.interference.lanes = InterferenceLanes::from_schedule(schedule, ntsc::consts::FRAME_RATE).map(std::sync::Arc::new),
+                StageParams::L625(p) => p.interference.lanes = InterferenceLanes::from_schedule(schedule, pal::consts::FRAME_RATE).map(std::sync::Arc::new),
+            }
+        }
+    }
     let source = PictureFormat::of_raster(stage_params[0].raster());
     // The programme starts at the source frame nearest to `--start`; every generation after
     // the first starts at its own first frame at or after the one before.

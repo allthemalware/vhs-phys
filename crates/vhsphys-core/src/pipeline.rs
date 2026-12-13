@@ -22,7 +22,7 @@ use super::electronics::{process_segment, DeckParams};
 use super::format::TapeSpeed;
 use super::head::*;
 use super::interference::{head_signal_gain, rf_pickup_add};
-use crate::interference_params::{InterferenceParams, MagnetKind};
+use crate::interference_params::{InterferenceLanes, InterferenceParams, MagnetKind};
 use super::mech::{Mech, MechParams};
 use super::record::*;
 use crate::rng::Rng;
@@ -531,9 +531,10 @@ pub struct Session {
     /// part-way into a clip with the tube on needs a pre-roll of frames before its first
     /// output frame to match a render of the whole clip.
     camera: Option<CameraTube>,
-    /// Optional parameter automation schedule for time-varying curves. A session reads it in three places: `push`
-    /// takes the camera's `iris_stops`, `render_rf` the tracking and head tracks, and `process` the picture tube's
-    /// `crt_magnet_*` tracks. A session in a `Chain` holds only the part of the schedule that belongs to it.
+    /// Optional parameter automation schedule for time-varying curves. A session reads it in four places: `push`
+    /// takes the camera's `iris_stops`, `render_rf` the tracking and head tracks, `process` the picture tube's
+    /// `crt_magnet_*` tracks, and the outside world's tracks reach the head's pickup, the video stages and the tube as the
+    /// lanes of `params.interference`. A session in a `Chain` holds only the part of the schedule that belongs to it.
     pub automation: Option<Arc<AutomationSchedule>>,
     frames: VecDeque<Arc<Baseband>>,
     pending_inputs: Vec<PendingInput>,
@@ -583,9 +584,24 @@ impl Session {
     }
 
     /// Set the schedule this session reads. The session reads all of it: the camera track (when the session has a
-    /// camera tube), the tracking and head tracks and the picture tube's magnet tracks.
+    /// camera tube), the tracking and head tracks, the picture tube's magnet tracks and the outside world's tracks.
     pub fn set_automation(&mut self, schedule: Option<AutomationSchedule>) {
-        self.automation = schedule.map(Arc::new);
+        self.set_shared_automation(schedule.map(Arc::new));
+    }
+
+    /// As `set_automation`, for a schedule shared with other sessions (the decks of a rack).
+    pub fn set_shared_automation(&mut self, schedule: Option<Arc<AutomationSchedule>>) {
+        self.automation = schedule;
+        self.attach_lanes();
+    }
+
+    /// Give the outside world the lanes of the schedule this session now holds (none for no schedule, or one without such
+    /// tracks), in the parameters the picture tube and the decoder read and in those the head's signal is rendered from.
+    /// The context the RF is rendered from holds its own copy of the parameters, so both are set.
+    fn attach_lanes(&mut self) {
+        let lanes = self.automation.as_deref().and_then(|s| InterferenceLanes::from_schedule(s, FRAME_RATE)).map(Arc::new);
+        self.params.interference.lanes = lanes.clone();
+        self.cx.p.interference.lanes = lanes;
     }
 
     pub fn with_automation(mut self, schedule: AutomationSchedule) -> Self {
@@ -1038,7 +1054,9 @@ impl Chain {
     /// Set the automation schedule. A schedule describes the camera that shot the picture and the deck and television
     /// the viewer is watching, so it is not handed to every generation. With one stage that stage takes the whole
     /// schedule. With more, the first stage (the only one fed with camera frames) takes only the camera tracks, the last
-    /// stage (the deck and picture tube the viewer sees) takes the whole schedule and the stages between take none.
+    /// stage (the deck and picture tube the viewer sees) takes the whole schedule and the stages between take none. The
+    /// outside world's tracks (the phone, the radio, the shielding, the ground loop, the stray field, the dimmer) go with the
+    /// last stage, as the head magnet's do.
     pub fn set_automation(&mut self, schedule: Option<AutomationSchedule>) {
         let whole = schedule.map(Arc::new);
         self.automation = whole.clone();
@@ -1052,6 +1070,8 @@ impl Chain {
             } else {
                 None
             };
+            // the outside world's tracks go where the rest of the deck's and the television's do
+            stage.attach_lanes();
         }
     }
 
