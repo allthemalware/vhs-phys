@@ -316,6 +316,10 @@ pub struct InterferenceLanes {
     pub ground_loop_mv: Option<AutomationTrack>,
     pub stray_field_ut: Option<AutomationTrack>,
     pub dimmer_angle_deg: Option<AutomationTrack>,
+    /// Hz added to the mains frequency.
+    pub mains_hz: Option<AutomationTrack>,
+    /// MHz added to the radio carrier.
+    pub radio_freq_mhz: Option<AutomationTrack>,
 }
 
 impl InterferenceLanes {
@@ -332,6 +336,8 @@ impl InterferenceLanes {
             ground_loop_mv: track("ground_loop_mv"),
             stray_field_ut: track("stray_field_ut"),
             dimmer_angle_deg: track("dimmer_angle_deg"),
+            mains_hz: track("mains_hz"),
+            radio_freq_mhz: track("radio_freq_mhz"),
         };
         (!lanes.is_empty()).then_some(lanes)
     }
@@ -344,6 +350,8 @@ impl InterferenceLanes {
             && self.ground_loop_mv.is_none()
             && self.stray_field_ut.is_none()
             && self.dimmer_angle_deg.is_none()
+            && self.mains_hz.is_none()
+            && self.radio_freq_mhz.is_none()
     }
 }
 
@@ -418,6 +426,48 @@ impl InterferenceParams {
         match lane_at(&self.lanes, |l| &l.dimmer_angle_deg, t_s) {
             Some(d) => (self.mains.dimmer_angle_deg + d).clamp(0.0, LANE_MAX_DIMMER_ANGLE_DEG),
             None => self.mains.dimmer_angle_deg,
+        }
+    }
+
+    /// Mains frequency at RF time `t_s`, Hz: `freq_hz + lane`. Not limited: the window keeps the
+    /// knob plus its lane inside the knob's range.
+    pub fn mains_hz_at(&self, t_s: f64) -> f64 {
+        match lane_at(&self.lanes, |l| &l.mains_hz, t_s) {
+            Some(d) => self.mains.freq_hz + d,
+            None => self.mains.freq_hz,
+        }
+    }
+    /// Cycles of the mains a lane has added between time 0 and `t_s`: the integral of the lane over
+    /// time (0 without a lane), so the phase stays continuous however the frequency moves.
+    pub fn mains_extra_cycles_at(&self, t_s: f64) -> f64 {
+        match self.lanes.as_deref() {
+            Some(l) => l.mains_hz.as_ref().map_or(0.0, |track| track.integral(0.0, t_s * l.frame_rate) / l.frame_rate),
+            None => 0.0,
+        }
+    }
+    /// The mains' phase angle at RF time `t_s`, rad: `TAU * freq_hz * t_s + phase`, exactly that
+    /// without a lane, plus `TAU` times the cycles a lane has added. Every use of the mains' phase
+    /// (hum, its derivative, the dimmer's zero crossings, the stray field) reads it here.
+    pub fn mains_angle_at(&self, t_s: f64) -> f64 {
+        let angle = std::f64::consts::TAU * self.mains.freq_hz * t_s + self.mains.phase;
+        match self.lanes.as_deref().and_then(|l| l.mains_hz.as_ref()) {
+            Some(_) => angle + std::f64::consts::TAU * self.mains_extra_cycles_at(t_s),
+            None => angle,
+        }
+    }
+    /// Radio carrier at RF time `t_s`, Hz: `freq_hz + lane * 1e6`.
+    pub fn radio_freq_hz_at(&self, t_s: f64) -> f64 {
+        match lane_at(&self.lanes, |l| &l.radio_freq_mhz, t_s) {
+            Some(d) => self.radio.freq_hz + d * 1.0e6,
+            None => self.radio.freq_hz,
+        }
+    }
+    /// Cycles of the carrier a lane has added between time 0 and `t_s` (0 without a lane): its phase
+    /// is the knob's rotation plus `TAU` times these, and its sidebands move with it.
+    pub fn radio_extra_cycles_at(&self, t_s: f64) -> f64 {
+        match self.lanes.as_deref() {
+            Some(l) => l.radio_freq_mhz.as_ref().map_or(0.0, |track| track.integral(0.0, t_s * l.frame_rate) * 1.0e6 / l.frame_rate),
+            None => 0.0,
         }
     }
 

@@ -44,6 +44,8 @@ const PARAMETERS: &[(&str, &[&str])] = &[
     ("ground_loop_mv", &[]),
     ("stray_field_ut", &[]),
     ("dimmer_angle_deg", &[]),
+    ("mains_hz", &[]),
+    ("radio_freq_mhz", &[]),
     // the camera tube, each an offset added to the look's value of the same name
     ("camera_temperature_c", &[]),
     ("camera_beam_ratio", &[]),
@@ -173,6 +175,48 @@ impl AutomationTrack {
                 Keyframe::hold(end_frame, end_val),
             ],
         }
+    }
+
+    /// The integral of the curve over the frames `from` to `to` (negative when `to < from`; 0 with no
+    /// keyframes), exact for every interpolation: before the first and after the last keyframe the curve
+    /// holds its end value, as `value_at` does. A lane on a frequency turns into phase through it.
+    pub fn integral(&self, from: f64, to: f64) -> f64 {
+        if self.keyframes.is_empty() {
+            return 0.0;
+        }
+        self.antiderivative(to) - self.antiderivative(from)
+    }
+
+    /// The integral from the first keyframe to `x` (negative before it).
+    fn antiderivative(&self, x: f64) -> f64 {
+        let k = &self.keyframes;
+        let first = &k[0];
+        if k.len() == 1 || x <= first.frame {
+            return first.value * (x - first.frame);
+        }
+        let mut acc = 0.0;
+        for pair in k.windows(2) {
+            let (a, b) = (&pair[0], &pair[1]);
+            let span = b.frame - a.frame;
+            let end = x.min(b.frame);
+            if span.abs() >= 1e-9 {
+                let u = end - a.frame;
+                let alpha = (u / span).clamp(0.0, 1.0);
+                // the integral of the easing factor from 0 to alpha
+                let eased = match a.interp {
+                    Interpolation::Hold => 0.0,
+                    Interpolation::Linear => 0.5 * alpha * alpha,
+                    Interpolation::Smooth => alpha.powi(3) - 0.5 * alpha.powi(4),
+                    Interpolation::Cosine => 0.5 * alpha - (std::f64::consts::PI * alpha).sin() / (2.0 * std::f64::consts::PI),
+                };
+                acc += a.value * u + (b.value - a.value) * span * eased;
+            }
+            if x <= b.frame {
+                return acc;
+            }
+        }
+        let last = &k[k.len() - 1];
+        acc + last.value * (x - last.frame)
     }
 
     /// Evaluate the parameter curve at `frame`.
