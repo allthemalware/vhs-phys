@@ -232,6 +232,12 @@ impl Tape {
     /// Paint spacing (`dd`) and magnetisation (`mag`) for track `n` over the
     /// window starting at global RF index `g0`.
     pub fn paint(&self, n: i64, g0: i64, head_width_um: f64, ctl: &mut Controls) {
+        self.paint_with(n, g0, head_width_um, self.p.edge_top_um, self.p.edge_bottom_um, ctl);
+    }
+
+    /// As `paint`, with the tape-edge lift at the top and bottom of the track (um) given for this
+    /// track: the defects, creases and roughness are the tape's own and do not depend on it.
+    pub fn paint_with(&self, n: i64, g0: i64, head_width_um: f64, edge_top_um: f64, edge_bottom_um: f64, ctl: &mut Controls) {
         let g = geo(self.p.speed);
         let u_n = self.p.position_m * 1e6 + n as f64 * g.advance;
         let g_in = switch_time(n);
@@ -252,12 +258,12 @@ impl Tape {
             }
         }
         // ---- edge / tension profile ----
-        if self.p.edge_top_um > 0.0 || self.p.edge_bottom_um > 0.0 {
+        if edge_top_um > 0.0 || edge_bottom_um > 0.0 {
             let tau = self.p.edge_lines * RF_PER_LINE as f64;
             for i in 0..m {
                 let gi = g0 + (i * STRIDE) as i64;
-                let top = self.p.edge_top_um * (-((gi - g_in).max(0) as f64) / tau).exp();
-                let bot = self.p.edge_bottom_um * (-((g_out - gi).max(0) as f64) / tau).exp();
+                let top = edge_top_um * (-((gi - g_in).max(0) as f64) / tau).exp();
+                let bot = edge_bottom_um * (-((g_out - gi).max(0) as f64) / tau).exp();
                 ctl.dd[i] += (top + bot) as f32;
             }
         }

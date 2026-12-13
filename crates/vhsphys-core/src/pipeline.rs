@@ -11,7 +11,7 @@
 
 use serde::{Deserialize, Serialize};
 use crate::automation::AutomationSchedule;
-use super::condition::TransportKnobs;
+use super::condition::{TensionTerms, TransportKnobs};
 use super::audio::AudioParams;
 use super::camera::{CameraParams, CameraTube};
 use super::composite::CompositeParams;
@@ -23,7 +23,7 @@ use super::format::TapeSpeed;
 use super::head::*;
 use super::interference::{head_signal_gain, rf_pickup_add};
 use crate::interference_params::{InterferenceLanes, InterferenceParams, MagnetKind};
-use super::mech::{Mech, MechParams};
+use super::mech::{Mech, MechParams, MechTerms};
 use super::record::*;
 use crate::rng::Rng;
 use super::tape::{Tape, TapeParams};
@@ -239,9 +239,31 @@ where
     let mut hp = p.heads[n.rem_euclid(2) as usize].clone();
     let mut tracking = p.tracking.clone();
     let mut itf = p.interference.clone();
+    // The tape-edge lift and the transport terms of this track when a tension lane moves them.
+    let mut tension_terms: Option<TensionTerms> = None;
 
     if let Some(schedule) = auto {
         let frame_pos = n as f64 / 2.0;
+        // The clog and tension lanes move the condition's own knobs, so they act on the configured
+        // values before the offsets below are added on top.
+        let knobs = p.transport_knobs.clone().unwrap_or_default();
+        if n.rem_euclid(2) as usize == knobs.clog_head {
+            if let Some(lane) = schedule.value_at("head_clog", frame_pos) {
+                (hp.extra_spacing_um, hp.gain) = knobs.clog_moved(hp.extra_spacing_um, hp.gain, lane);
+            }
+        }
+        if let Some(lane) = schedule.value_at("tension_error", frame_pos) {
+            if lane != 0.0 {
+                let configured = TensionTerms {
+                    edge_top_um: p.tape.edge_top_um,
+                    edge_bottom_um: p.tape.edge_bottom_um,
+                    tension_ns: p.mech.tension_ns,
+                    flag_us: p.mech.flag_us,
+                    switch_us: p.mech.switch_us,
+                };
+                tension_terms = Some(knobs.tension_moved(&configured, lane));
+            }
+        }
         if let Some(off) = schedule.tracking_offset(frame_pos) {
             tracking.offset_um += off;
         }
@@ -285,7 +307,10 @@ where
     }
 
     let mut ctl = Controls::new(len);
-    cx.mech.fill_warp(n, g0, &mut ctl);
+    match &tension_terms {
+        Some(t) => cx.mech.fill_warp_with(n, g0, MechTerms { tension_ns: t.tension_ns, flag_us: t.flag_us, switch_us: t.switch_us }, &mut ctl),
+        None => cx.mech.fill_warp(n, g0, &mut ctl),
+    }
     if let Some(schedule) = auto {
         let frame_pos = n as f64 / 2.0;
         if let Some(tension) = schedule.tension(frame_pos) {
@@ -302,7 +327,10 @@ where
             }
         }
     }
-    cx.tape.paint(n, g0, hp.width_um, &mut ctl);
+    match &tension_terms {
+        Some(t) => cx.tape.paint_with(n, g0, hp.width_um, t.edge_top_um, t.edge_bottom_um, &mut ctl),
+        None => cx.tape.paint(n, g0, hp.width_um, &mut ctl),
+    }
     if hp.extra_spacing_um != 0.0 {
         for v in ctl.dd.iter_mut() {
             *v += hp.extra_spacing_um as f32;

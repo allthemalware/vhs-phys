@@ -81,6 +81,9 @@ struct Bank {
     f: Vec<f64>,
     a: Vec<f64>,
     ph: Vec<f64>,
+    /// The amplitudes at unit rms: a bank re-scaled to another rms keeps its frequencies, its phases and
+    /// its shape, so the same draws give the same process at a different level.
+    shape: Vec<f64>,
 }
 
 impl Bank {
@@ -98,18 +101,46 @@ impl Bank {
             p.push(psd(fk) * df);
         }
         let tot: f64 = p.iter().sum();
-        let a: Vec<f64> = p.iter().map(|v| (2.0 * v / tot).sqrt() * rms).collect();
+        let shape: Vec<f64> = p.iter().map(|v| (2.0 * v / tot).sqrt()).collect();
+        let a: Vec<f64> = shape.iter().map(|v| v * rms).collect();
         let ph: Vec<f64> = (0..n).map(|_| rng.range(0.0, 2.0 * PI)).collect();
-        Self { f, a, ph }
+        Self { f, a, ph, shape }
     }
 
     fn value_at(&self, t: f64) -> f64 {
+        self.value_with(&self.a, t)
+    }
+
+    /// The process at time `t` with the amplitudes `a` in place of the bank's own.
+    fn value_with(&self, a: &[f64], t: f64) -> f64 {
         let mut s = 0.0;
         for i in 0..self.f.len() {
-            s += self.a[i] * (2.0 * PI * self.f[i] * t + self.ph[i]).cos();
+            s += a[i] * (2.0 * PI * self.f[i] * t + self.ph[i]).cos();
         }
         s
     }
+
+    /// The amplitudes this bank would have been built with at `rms`.
+    fn amplitudes(&self, rms: f64) -> Vec<f64> {
+        self.shape.iter().map(|v| v * rms).collect()
+    }
+}
+
+/// The transport terms a lane can move from track to track.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct MechTerms {
+    /// Tape-path resonance rms (ns).
+    pub tension_ns: f64,
+    /// Tension kick at head-in (us).
+    pub flag_us: f64,
+    /// Head-switch error at head-out (us).
+    pub switch_us: f64,
+}
+
+/// Rms of the tape-path resonance in seconds, from nanoseconds. One expression for the bank built
+/// with the mech and the one re-scaled for a track, so both give the same amplitudes.
+fn tension_rms(tension_ns: f64) -> f64 {
+    tension_ns * 1e-9
 }
 
 pub struct Mech {
@@ -126,7 +157,7 @@ impl Mech {
         let slow = Bank::new(seed, 11, 40, 0.3, 8.0, p.slow_us * 1e-6, |f| 1.0 / f);
         let (f0, q) = (p.tension_hz, p.tension_q);
         // second-order resonance power spectrum |H|^2 of a white-driven mass-spring
-        let tension = Bank::new(seed, 12, 48, f0 * 0.3, f0 * 3.0, p.tension_ns * 1e-9, move |f| {
+        let tension = Bank::new(seed, 12, 48, f0 * 0.3, f0 * 3.0, tension_rms(p.tension_ns), move |f| {
             let x = f / f0;
             1.0 / ((1.0 - x * x).powi(2) + (x / q).powi(2))
         });
@@ -136,9 +167,19 @@ impl Mech {
         Self { p, seed, slow, tension, stick, drum_phase }
     }
 
+    /// The terms of the transport as the mech was built with them.
+    pub fn terms(&self) -> MechTerms {
+        MechTerms { tension_ns: self.p.tension_ns, flag_us: self.p.flag_us, switch_us: self.p.switch_us }
+    }
+
     /// Continuous time-base error in seconds at global time `t` (s).
     fn base(&self, t: f64) -> f64 {
-        let mut e = self.slow.value_at(t) + self.tension.value_at(t) + self.stick.value_at(t);
+        self.base_with(&self.tension.a, t)
+    }
+
+    /// As `base`, with the tape-path resonance at the amplitudes `tension_a`.
+    fn base_with(&self, tension_a: &[f64], t: f64) -> f64 {
+        let mut e = self.slow.value_at(t) + self.tension.value_with(tension_a, t) + self.stick.value_at(t);
         let w = 2.0 * PI * FRAME_RATE;
         for k in 0..3 {
             let amp = self.p.drum_ns * 1e-9 / ((k + 1) * (k + 1)) as f64 * 1.3;
@@ -184,11 +225,25 @@ impl Mech {
     /// Fill `ctl.warp` for the track window starting at global RF index `g0` of
     /// track `n` (whose head-in point is `switch_time(n)`).
     pub fn fill_warp(&self, n: i64, g0: i64, ctl: &mut Controls) {
+        self.fill_warp_with(n, g0, self.terms(), ctl);
+    }
+
+    /// As `fill_warp`, with the transport terms of `terms` for this track. The random draws of a
+    /// track never depend on the terms: the resonance is the same process at another level, so a
+    /// constant set of terms gives exactly what a mech built from them gives.
+    pub fn fill_warp_with(&self, n: i64, g0: i64, terms: MechTerms, ctl: &mut Controls) {
         let g_in = switch_time(n);
         let g_out = switch_time(n + 1);
         let step = if n.rem_euclid(2) == 1 { self.p.head_step_us * 1e-6 } else { 0.0 };
-        let (flag, tf) = (self.p.flag_us * 1e-6, self.p.flag_lines * RF_PER_LINE as f64);
-        let (sw, ts) = (self.p.switch_us * 1e-6, self.p.switch_lines * RF_PER_LINE as f64);
+        let (flag, tf) = (terms.flag_us * 1e-6, self.p.flag_lines * RF_PER_LINE as f64);
+        let (sw, ts) = (terms.switch_us * 1e-6, self.p.switch_lines * RF_PER_LINE as f64);
+        let rescaled;
+        let tension_a: &[f64] = if terms.tension_ns == self.p.tension_ns {
+            &self.tension.a
+        } else {
+            rescaled = self.tension.amplitudes(tension_rms(terms.tension_ns));
+            &rescaled
+        };
         // coarse evaluation of the smooth processes, then linear interpolation
         const COARSE: usize = 256;
         let m = ctl.warp.len();
@@ -196,7 +251,7 @@ impl Mech {
         let mut coarse = Vec::with_capacity(n_coarse);
         for c in 0..n_coarse {
             let g = g0 + (c * COARSE) as i64;
-            coarse.push(self.base(g as f64 / FS_RF));
+            coarse.push(self.base_with(tension_a, g as f64 / FS_RF));
         }
         for i in 0..m {
             let g = g0 + (i * STRIDE) as i64;
