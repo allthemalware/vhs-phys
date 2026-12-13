@@ -264,7 +264,9 @@ fn a_stepped_lane_acts_from_its_frame_on_and_not_before() {
         assert_same(&video_terms(&lane, after), &video_terms(&moved, after), &format!("{name}: after the step"));
         // the sound buffer spans about six frames, so it starts well before the step to end before it
         let before_s = ((at - 7.0) / FRAME_RATE * AUDIO_RATE) as i64;
-        let after_s = ((at + 0.2) / FRAME_RATE * AUDIO_RATE) as i64;
+        // a half cycle whose zero crossing comes just before the step fires at its old angle up to a
+        // half cycle later and rings on, so the sound is compared from half a frame after the step
+        let after_s = ((at + 0.5) / FRAME_RATE * AUDIO_RATE) as i64;
         assert_same(&audio(&lane, before_s), &audio(&everything_on(), before_s), &format!("{name}: sound before the step"));
         assert_same(&audio(&lane, after_s), &audio(&moved, after_s), &format!("{name}: sound after the step"));
     }
