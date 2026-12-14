@@ -75,13 +75,13 @@ A run without lanes reads none: each stage checks once whether a lane is set. Wi
 
 | preset, lane | without | with |
 |---|---:|---:|
-| `worn`, `mains_sag` and `mains_hz` | 17.0 fps | 16.7 fps |
-| `worn`, `mains_hz` | 16.8 fps | 16.6 fps |
+| `worn`, `mains_sag` and `mains_hz` | 17.0 fps | 16.1 fps |
+| `worn`, `mains_hz` | 17.0 fps | 16.3 fps |
 | `worn`, `ground_loop_mv` | 16.7 fps | 16.2 fps |
-| `dimmer`, `mains_hz` | 17.2 fps | 17.0 fps |
+| `dimmer`, `mains_hz` | 17.2 fps | 16.4 fps |
 | `ham-radio`, `radio_freq_mhz` | 17.0 fps | 13.5 fps |
 
-The radio frequency lane costs about a fifth: the carrier's phasors are turned at every RF sample by the cycles the lane has added, which takes the lane's integral and a sine and cosine per sample.
+A lane on the mains sag or frequency costs about 5 %: the deck's supply is worked out from the condition's knobs at every baseband sample, twice (as moved and as configured), with the lane's integral for the ripple's angle. The radio frequency lane costs about a fifth: the carrier's phasors are turned at every RF sample by the cycles the lane has added, which takes the lane's integral and a sine and cosine per sample.
 
 ## What did not help
 
