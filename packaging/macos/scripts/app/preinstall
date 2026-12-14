@@ -1,0 +1,12 @@
+#!/bin/bash
+# Runs as root before VHS-Phys.app is installed. $3 is the target volume.
+# A new version brings a new Python bundle, and the ffmpeg of an earlier install sits inside the
+# old app: nothing of it may stay behind.
+set -euo pipefail
+
+app="${3%/}/Applications/VHS-Phys.app"
+if [[ -d "$app" ]]; then
+    echo "removing the earlier $app"
+    rm -rf "$app"
+fi
+exit 0

@@ -1,0 +1,44 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+The macOS installer of vhs-phys. scripts/macos_installer.sh puts the version in place of
+@APP_VERSION@ and builds it with productbuild from two packages: the app, and a package with no
+files whose script downloads ffmpeg (scripts/ffmpeg/postinstall, which pins the build; the
+version and size in the ffmpeg choice below follow it).
+
+The choices are installed in the order of the outline, so the app is in place before ffmpeg is
+put into it.
+-->
+<installer-gui-script minSpecVersion="2">
+    <title>VHS-Phys</title>
+    <organization>org.vhsphys</organization>
+    <welcome file="welcome.html" mime-type="text/html"/>
+    <license file="LICENSE.txt" mime-type="text/plain"/>
+    <conclusion file="conclusion.html" mime-type="text/html"/>
+    <!-- The app and the ffmpeg it downloads are built for Apple silicon. -->
+    <options customize="always" require-scripts="false" hostArchitectures="arm64" rootVolumeOnly="true"/>
+    <domains enable_anywhere="false" enable_currentUserHome="false" enable_localSystem="true"/>
+    <!-- The bundled Qt (PySide6 6.12) needs macOS 14. -->
+    <volume-check>
+        <allowed-os-versions>
+            <os-version min="14.0"/>
+        </allowed-os-versions>
+    </volume-check>
+    <choices-outline>
+        <line choice="app"/>
+        <line choice="ffmpeg"/>
+    </choices-outline>
+    <choice id="app"
+            title="VHS-Phys"
+            description="The VHS-Phys window and the vhsphys command line tool, in the Applications folder."
+            selected="true" enabled="false">
+        <pkg-ref id="org.vhsphys.vhs-phys"/>
+    </choice>
+    <choice id="ffmpeg"
+            title="Download ffmpeg and ffprobe 9.1"
+            description="VHS-Phys needs ffmpeg and ffprobe to read and write video. The installer downloads a static build from ffmpeg.martin-riedl.de (about 57 MB), checks it against a pinned SHA-256 and puts it inside the app. Leave this out if ffmpeg is installed already, with Homebrew for example."
+            start_selected="true">
+        <pkg-ref id="org.vhsphys.vhs-phys.ffmpeg"/>
+    </choice>
+    <pkg-ref id="org.vhsphys.vhs-phys" version="@APP_VERSION@" onConclusion="none">app.pkg</pkg-ref>
+    <pkg-ref id="org.vhsphys.vhs-phys.ffmpeg" version="@APP_VERSION@" onConclusion="none">ffmpeg.pkg</pkg-ref>
+</installer-gui-script>

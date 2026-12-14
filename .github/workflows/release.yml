@@ -54,12 +54,36 @@ jobs:
         if: runner.os == 'Windows'
         shell: bash
         run: scripts/smoke_installer.sh dist/vhs-phys-*-setup.exe
+      - name: Build Linux installer
+        if: runner.os == 'Linux'
+        shell: bash
+        run: PYTHON=python scripts/linux_installer.sh "${{ github.ref_type == 'tag' && github.ref_name || '' }}"
+      - name: Smoke test Linux installer
+        if: runner.os == 'Linux'
+        shell: bash
+        # On clean systems, which have only what the package brings; this runner's ffmpeg is older
+        # than the package accepts.
+        run: |
+          for image in debian:bookworm ubuntu:24.04; do
+            docker run --rm -v "$PWD:/src:ro" "$image" bash -c \
+              'apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends xvfb xauth >/dev/null && /src/scripts/smoke_linux_installer.sh /src/dist/vhs-phys-*.deb'
+          done
+      - name: Build macOS installer
+        if: runner.os == 'macOS'
+        shell: bash
+        run: PYTHON=python scripts/macos_installer.sh
+      - name: Smoke test macOS installer
+        if: runner.os == 'macOS'
+        shell: bash
+        run: scripts/smoke_macos_installer.sh dist/vhs-phys-*.pkg
       - uses: actions/upload-artifact@v4
         with:
           name: vhs-phys-${{ matrix.platform }}
           path: |
             dist/vhs-phys-*.${{ runner.os == 'Linux' && 'tar.gz' || 'zip' }}
             dist/vhs-phys-*-setup.exe
+            dist/vhs-phys-*.deb
+            dist/vhs-phys-*.pkg
 
   release:
     needs: build

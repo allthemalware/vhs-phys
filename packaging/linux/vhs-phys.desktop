@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Name=VHS-Phys
+GenericName=VHS Simulator
+Comment=Record a video onto a simulated VHS tape and play it back
+Exec=vhs-phys %f
+Icon=vhs-phys
+Terminal=false
+Categories=AudioVideo;Video;
+MimeType=video/mp4;video/x-matroska;video/webm;video/quicktime;video/x-msvideo;video/mpeg;video/mp2t;
+Keywords=VHS;tape;analog;CRT;video;effect;
+StartupWMClass=vhs-phys

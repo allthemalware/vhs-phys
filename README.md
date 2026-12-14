@@ -19,7 +19,11 @@ Left to right, top to bottom: source, pristine, good, worn, bad, ruined.
 
 On Windows, run the installer (`vhs-phys-…-windows-x86_64-setup.exe`) from the [Releases page](https://github.com/allthemalware/vhs-phys/releases). It installs for your user only, needs no administrator rights, and downloads ffmpeg and ffprobe into the app's folder (about 35 MB). vhs-phys is then in the Start menu, and the command line tool `vhsphys.exe` is in the same folder. If you have ffmpeg already, untick the download task and keep ffmpeg on your PATH. The installer is unsigned, so Windows may show a SmartScreen prompt: choose More info, then Run anyway.
 
-On Linux and macOS, or to use the portable Windows zip, get the archive for your system from the same page, unpack all of it, and run `vhs-phys` (or `VHS-Phys.app` on macOS). The command line tool `vhsphys` is in the same folder. Install ffmpeg, or place ffmpeg and ffprobe in that folder. On Windows use a GPL build such as gyan.dev's: vhs-phys writes video with the libx264 encoder, which LGPL builds leave out. The macOS app is unsigned; right-click it and choose Open the first time.
+On Ubuntu 24.04, Debian 12 or later, or a system built on them, open `vhs-phys-…-linux-x86_64.deb` from the same page: it opens in the desktop's software installer. Or install it in a terminal with `sudo apt install ./vhs-phys-…-linux-x86_64.deb`. Either way ffmpeg comes with it, from the distribution. vhs-phys is then in the applications menu, and `vhs-phys` (the window) and `vhsphys` (the command line tool) are on the PATH. Remove it in the software installer or with `sudo apt remove vhs-phys`.
+
+On a Mac with Apple silicon and macOS 14 or later, open `vhs-phys-…-macos-arm64.pkg`. **The macOS installer has not been tested on Mac hardware yet**: it is built and checked on GitHub's macOS runners only, so please report what happens on your Mac in the [issues](https://github.com/allthemalware/vhs-phys/issues). Installer puts VHS-Phys in Applications and, unless you leave it out under Installation Type, downloads ffmpeg and ffprobe 9.1 into the app (Martin Riedl's static build, about 57 MB, checked against a pinned SHA-256). If you leave it out, install ffmpeg with Homebrew (`brew install ffmpeg`): the app finds it there. The command line tool is `/Applications/VHS-Phys.app/Contents/MacOS/vhsphys`. The package is unsigned: if macOS will not open it, choose Open Anyway in System Settings, Privacy & Security. To remove VHS-Phys, move it to the Trash and run `sudo pkgutil --forget org.vhsphys.vhs-phys`.
+
+On other Linux systems, or to use the portable zips, get the archive for your system from the same page, unpack all of it, and run `vhs-phys` (or `VHS-Phys.app` on macOS). The command line tool `vhsphys` is in the same folder. Install ffmpeg, or place ffmpeg and ffprobe in that folder. On Windows use a GPL build such as gyan.dev's: vhs-phys writes video with the libx264 encoder, which LGPL builds leave out. The macOS app is unsigned; right-click it and choose Open the first time.
 
 This is the standalone prototype. The Rust core (`vhsphys-core`) is written so it
 can be wrapped as a plugin later (see `docs/PLUGIN.md`).
@@ -525,7 +529,8 @@ python/vhsgui         desktop front end (PySide6) for the command line tool
 python/vhslab         reference physics, validation report, tuning and plotting tools
 python/tests          pytest suite for the lab, the window and the packaged app
 presets/              example config files (`--config`)
-packaging/            PyInstaller spec and entry point of the packaged app
+packaging/            PyInstaller spec and entry point of the packaged app; the installers' files
+                      (windows/, macos/, linux/ for the menu entry and icon)
 docs/                 RESEARCH, ARCHITECTURE, ROADMAP, PLUGIN, PERFORMANCE, COMPARISON,
                       PHYSICAL_MODELLING_RESEARCH, TAPE_SPEEDS, COMPOSITE, AUDIO, INTERFERENCE,
                       PAL, CAMERA, CAMERA_RESEARCH, MEASUREMENTS_WANTED, BOUNCE, GPU_RESEARCH,
@@ -539,6 +544,10 @@ scripts/screenshots.sh  regenerate the pictures of the window and of the camera 
 scripts/package.sh    build the packaged app into dist/ (scripts/smoke_bundle.sh checks the archive)
 scripts/windows_installer.sh  build the Windows installer from it with Inno Setup (packaging/windows/vhs-phys.iss;
                       scripts/smoke_installer.sh installs, uses and uninstalls it)
+scripts/linux_installer.sh  build the Debian package from it (scripts/smoke_linux_installer.sh
+                      installs it with apt, uses and removes it)
+scripts/macos_installer.sh  build the macOS installer package from it (packaging/macos/;
+                      scripts/smoke_macos_installer.sh installs, uses and removes it)
 ```
 
 ## License
@@ -577,7 +586,7 @@ See [`docs/ROADMAP.md`](docs/ROADMAP.md) for full notes and physics references.
 ### Ultra-long-term goals
 * **GPU compute architecture**: Compute shaders (WGPU / Vulkan / Metal / DirectX) for Lorentzian pulse rendering, delay-line discriminator, and RF filters to achieve real-time ($\ge 24$ fps) playback.
 * **VFX and NLE plugins**: OpenFX (DaVinci Resolve, Nuke, Vegas), Adobe After Effects / Premiere Pro, and Blender compositor integration.
-* **Cross-platform release binaries**: Automated CI builds on a version tag. *(Done for Linux `x86_64`, Windows `x86_64` and macOS `aarch64`; macOS `x86_64` to do)*
+* **Cross-platform release binaries**: Automated CI builds on a version tag. *(Done for Linux `x86_64`, Windows `x86_64` and macOS `aarch64`, with an installer for each; macOS `x86_64` to do)*
 * **Android APK**: Mobile port using NDK and Vulkan compute for retro camera emulation and video processing.
 * **Expanded media formats**: Analog formats (Betamax, Video8, Hi8, U-matic) and digital tape simulation (MiniDV / DVCAM macroblocking and dropouts).
 * **Multi-generation bounce simulation**: racks of decks of different standards with explicit links and a reference standards converter are in (`docs/BOUNCE.md`); still to come are cable and connector profiles, measured deck and converter profiles and previews of intermediate generations.

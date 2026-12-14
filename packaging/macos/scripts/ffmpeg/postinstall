@@ -1,0 +1,57 @@
+#!/bin/bash
+# Runs as root when "Download ffmpeg and ffprobe" is selected, after VHS-Phys.app is installed.
+# $3 is the target volume.
+#
+# Downloads a pinned static ffmpeg build for Apple silicon (Martin Riedl's, a GPL build with the
+# libx264 encoder vhsphys writes with), refuses it unless its SHA-256 matches, and puts ffmpeg and
+# ffprobe beside the app's executable, where the window looks first. Its output goes to the
+# installer log (/var/log/install.log). A failure fails the install, which can then be run again
+# with the download left out.
+#
+# To move to a newer ffmpeg: take the release folder of the macOS arm64 build from
+# https://ffmpeg.martin-riedl.de and the SHA-256 of its ffmpeg.zip and ffprobe.zip (each has a
+# .sha256 beside it), and change the version and size in the ffmpeg choice of distribution.xml.
+set -euo pipefail
+
+FFMPEG_URL="https://ffmpeg.martin-riedl.de/download/macos/arm64/1795207104_9.1"
+FFMPEG_SHA256="1f66e9a690a7f1c9e60b012379f8869c11818d1797f45b21dbb2f2564ba61ae1"
+FFPROBE_SHA256="6ef2df5f575042923a28537ab37adf936f28bf3e7b85de23a1447ed447ec1dbd"
+DOWNLOAD_TIMEOUT_S=900  # a slow line still gets 57 MB through
+
+app="${3%/}/Applications/VHS-Phys.app"
+destination="$app/Contents/MacOS"
+if [[ ! -d "$destination" ]]; then
+    echo "VHS-Phys.app is not installed at $app" >&2
+    exit 1
+fi
+
+work="$(mktemp -d)"
+trap 'rm -rf "$work"' EXIT
+
+fetch() {
+    local name="$1" expected="$2" actual
+    echo "downloading $FFMPEG_URL/$name.zip"
+    curl --fail --silent --show-error --location --retry 3 --connect-timeout 30 \
+        --max-time "$DOWNLOAD_TIMEOUT_S" --output "$work/$name.zip" "$FFMPEG_URL/$name.zip"
+    actual="$(shasum -a 256 "$work/$name.zip" | awk '{print $1}')"
+    if [[ "$actual" != "$expected" ]]; then
+        echo "$name.zip has the SHA-256 $actual, not the expected $expected" >&2
+        return 1
+    fi
+    mkdir "$work/$name"
+    ditto -x -k "$work/$name.zip" "$work/$name"
+    if [[ ! -f "$work/$name/$name" ]]; then
+        echo "$name.zip holds no $name" >&2
+        return 1
+    fi
+    install -m 755 "$work/$name/$name" "$destination/$name"
+}
+
+fetch ffmpeg "$FFMPEG_SHA256"
+fetch ffprobe "$FFPROBE_SHA256"
+
+# Adding programs changes the bundle, so seal it again (ad hoc), as the build did: an
+# Apple-silicon Mac refuses a broken seal.
+codesign --force --deep --sign - "$app"
+echo "ffmpeg and ffprobe are in $destination"
+exit 0

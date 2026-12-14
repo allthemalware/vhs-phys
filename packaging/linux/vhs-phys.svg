@@ -1,0 +1,23 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="256" height="256" viewBox="0 0 256 256">
+  <rect x="8" y="8" width="240" height="240" rx="44" fill="#040a05"/>
+  <rect x="10" y="10" width="236" height="236" rx="42" fill="none" stroke="#1d5a2b" stroke-width="4"/>
+  <!-- A wide faint stroke under the bright one reads as phosphor glow, without a filter. -->
+  <g fill="none" stroke="#2bd14f" stroke-opacity="0.25" stroke-width="18" stroke-linejoin="round" stroke-linecap="round">
+    <rect x="36" y="62" width="184" height="132" rx="14"/>
+    <circle cx="96" cy="114" r="18"/>
+    <circle cx="160" cy="114" r="18"/>
+  </g>
+  <g fill="none" stroke="#62ff82" stroke-width="8" stroke-linejoin="round" stroke-linecap="round">
+    <rect x="36" y="62" width="184" height="132" rx="14"/>
+    <rect x="62" y="84" width="132" height="60" rx="8"/>
+    <circle cx="96" cy="114" r="18"/>
+    <circle cx="160" cy="114" r="18"/>
+    <path d="M74 194 L88 166 H168 L182 194"/>
+  </g>
+  <g fill="none" stroke="#62ff82" stroke-width="5" stroke-linecap="round">
+    <path d="M96 102 V126 M85.6 108 L106.4 120 M85.6 120 L106.4 108"/>
+    <path d="M160 102 V126 M149.6 108 L170.4 120 M149.6 120 L170.4 108"/>
+  </g>
+  <circle cx="58" cy="176" r="5" fill="#62ff82"/>
+  <circle cx="198" cy="176" r="5" fill="#62ff82"/>
+</svg>

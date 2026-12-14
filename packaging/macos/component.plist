@@ -1,0 +1,24 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+How pkgbuild treats VHS-Phys.app. Not relocatable: otherwise Installer would update a copy it
+finds elsewhere, such as one unpacked from the zip into Downloads, instead of installing into
+Applications. Not version checked: the bundle carries no version of its own, and installing the
+same or an older release over a newer one must work.
+-->
+<plist version="1.0">
+<array>
+    <dict>
+        <key>BundleHasStrictIdentifier</key>
+        <true/>
+        <key>BundleIsRelocatable</key>
+        <false/>
+        <key>BundleIsVersionChecked</key>
+        <false/>
+        <key>BundleOverwriteAction</key>
+        <string>upgrade</string>
+        <key>RootRelativeBundlePath</key>
+        <string>VHS-Phys.app</string>
+    </dict>
+</array>
+</plist>
