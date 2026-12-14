@@ -200,8 +200,12 @@ fn a_step_in_the_radio_frequency_keeps_the_carrier_continuous() {
 fn a_constant_mains_lane_from_the_schedule_gives_the_picture_of_the_knob_moved() {
     let mut base = config::build(Some("pristine"), "", 4).unwrap();
     base.interference.mains.ground_loop_mv = 250.0;
-    let mut knob = base.clone();
-    knob.interference.mains.freq_hz += 1.5;
+    // The lane moves the condition's mains frequency knob, which sets both the outside world's mains and the deck's
+    // supply, so the knob is moved where the condition takes it.
+    let hz = base.interference.mains.freq_hz + 1.5;
+    let mut knob = config::build(Some("pristine"), &format!("[condition]\nmains_hz = {hz:?}\n"), 4).unwrap();
+    knob.interference.mains.ground_loop_mv = 250.0;
+    assert_eq!(knob.deck.supply.mains_hz, hz);
     let mut s = AutomationSchedule::new();
     s.set_track("mains_hz", AutomationTrack::constant(1.5));
     let input: Vec<Frame> = (0..3).map(|_| flat_frame(150)).collect();

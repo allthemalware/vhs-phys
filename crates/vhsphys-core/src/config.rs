@@ -68,6 +68,10 @@ pub fn apply_overrides(p: &Params, text: &str) -> Result<Params, String> {
         }
     }
     let mut out: Params = base.try_into().map_err(|e| format!("config: {e}"))?;
+    // The condition's knobs are never written to a file, so the round trip drops them; the lanes move the values those
+    // knobs give, so they are carried across as they were.
+    out.transport_knobs = p.transport_knobs.clone();
+    out.supply_knobs = p.supply_knobs.clone();
     if let Some(s) = keep_seed {
         out.seed = s;
     }
