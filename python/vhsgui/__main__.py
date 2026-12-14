@@ -6,6 +6,7 @@ import os
 import shutil
 import sys
 from collections.abc import Sequence
+from pathlib import Path
 
 EXIT_FAILURE = 1
 EXIT_MISSING_TOOL = 2
@@ -23,6 +24,18 @@ WINDOWS_FFMPEG_HINT = (
 )
 MISSING_WINDOWS_FFMPEG = "ffmpeg not found. " + WINDOWS_FFMPEG_HINT
 MISSING_WINDOWS_FFPROBE = "ffprobe not found. " + WINDOWS_FFMPEG_HINT
+MACOS_FFMPEG_HINT = (
+    "Install it with Homebrew (brew install ffmpeg), or run the VHS-Phys installer "
+    "and leave \"Download ffmpeg and ffprobe\" selected."
+)
+MISSING_MACOS_FFMPEG = "ffmpeg not found. " + MACOS_FFMPEG_HINT
+MISSING_MACOS_FFPROBE = "ffprobe not found. " + MACOS_FFMPEG_HINT
+# Homebrew's folders on Apple silicon and on Intel Macs
+MACOS_TOOL_DIRS = ("/opt/homebrew/bin", "/usr/local/bin")
+# the desktop entry the Linux packages install; the desktop matches the window to it for its icon
+DESKTOP_FILE_NAME = "vhs-phys"
+APP_COMMAND = "vhs-phys"  # the packaged app, and the launcher the Linux packages install
+LIBRARY_PATH = "LD_LIBRARY_PATH"
 DIALOG_TITLE = "vhs-phys"
 PLATFORM = sys.platform  # read at each call, so a test can stand in another system
 
@@ -43,8 +56,9 @@ examples:
 def _parse(argv: Sequence[str] | None) -> argparse.Namespace:
     from vhsgui import backend
 
+    installed = bool(backend.bundle_dirs()) or Path(sys.argv[0]).name == APP_COMMAND
     parser = argparse.ArgumentParser(
-        prog="vhs-phys" if backend.bundle_dirs() else "python -m vhsgui",
+        prog=APP_COMMAND if installed else "python -m vhsgui",
         description=HELP_DESCRIPTION,
         epilog=HELP_EPILOG,
         formatter_class=argparse.RawDescriptionHelpFormatter,
@@ -110,6 +124,39 @@ def add_bundle_to_path() -> None:
         os.environ["PATH"] = os.pathsep.join([*additions, *existing])
 
 
+def restore_library_path() -> None:
+    """Take the packaged app's own folders back off LD_LIBRARY_PATH, where its launcher put them.
+    Every tool the window starts would inherit them, and the system's ffmpeg would then load the
+    app's copies of libraries such as libstdc++, older than its own, and fail to start. The app
+    keeps finding its libraries: the loader reads the variable once, when the process starts."""
+    from vhsgui import backend
+
+    bundle = set(backend.bundle_dirs())
+    parts = [part for part in os.environ.get(LIBRARY_PATH, "").split(os.pathsep) if part]
+    if not bundle or not parts:
+        return
+    kept = [part for part in parts if Path(part).resolve() not in bundle]
+    if len(kept) == len(parts):
+        return
+    if kept:
+        os.environ[LIBRARY_PATH] = os.pathsep.join(kept)
+    else:
+        del os.environ[LIBRARY_PATH]
+
+
+def add_macos_tool_dirs() -> None:
+    """Let the packaged macOS app find a Homebrew ffmpeg. Started from the Finder it gets only the
+    system folders on its PATH, never the shell's. Homebrew's folders go last, after the app's own."""
+    from vhsgui import backend
+
+    if PLATFORM != "darwin" or not backend.bundle_dirs():
+        return
+    existing = [part for part in os.environ.get("PATH", "").split(os.pathsep) if part]
+    additions = [directory for directory in MACOS_TOOL_DIRS if directory not in existing]
+    if additions:
+        os.environ["PATH"] = os.pathsep.join([*existing, *additions])
+
+
 def _run_window(args: argparse.Namespace, binary: str, ffmpeg: str, ffprobe: str) -> int:
     # Qt is loaded only now, so `--help` and the tool checks work without a display.
     from PySide6.QtCore import QEventLoop, QTimer
@@ -120,6 +167,7 @@ def _run_window(args: argparse.Namespace, binary: str, ffmpeg: str, ffprobe: str
 
     app = QApplication(sys.argv[:1])
     app.setStyle("Fusion")
+    app.setDesktopFileName(DESKTOP_FILE_NAME)
     try:
         window = MainWindow(binary, ffmpeg=ffmpeg, ffprobe=ffprobe)
     except GuiError as err:
@@ -173,13 +221,16 @@ def _run_window(args: argparse.Namespace, binary: str, ffmpeg: str, ffprobe: str
 
 
 def main(argv: Sequence[str] | None = None) -> int:
+    restore_library_path()
     add_bundle_to_path()
+    add_macos_tool_dirs()
     args = _parse(argv)
     from vhsgui import backend
     from vhsgui.model import GuiError
 
     screenshot = bool(args.screenshot)
     windows = PLATFORM == "win32"
+    macos_app = PLATFORM == "darwin" and bool(backend.bundle_dirs())
     try:
         binary = backend.find_binary(args.binary)
     except GuiError as err:
@@ -192,13 +243,21 @@ def main(argv: Sequence[str] | None = None) -> int:
     if ffmpeg is None:
         if windows:
             message = MISSING_WINDOWS_FFMPEG
+        elif macos_app:
+            message = MISSING_MACOS_FFMPEG
         else:
             message = MISSING_BUNDLED_FFMPEG if backend.bundle_dirs() else MISSING_FFMPEG
         report(message, screenshot=screenshot)
         return EXIT_MISSING_TOOL
     ffprobe = shutil.which("ffprobe")
     if ffprobe is None:
-        report(MISSING_WINDOWS_FFPROBE if windows else MISSING_FFPROBE, screenshot=screenshot)
+        if windows:
+            message = MISSING_WINDOWS_FFPROBE
+        elif macos_app:
+            message = MISSING_MACOS_FFPROBE
+        else:
+            message = MISSING_FFPROBE
+        report(message, screenshot=screenshot)
         return EXIT_MISSING_TOOL
     return _run_window(args, str(binary), ffmpeg, ffprobe)
 
