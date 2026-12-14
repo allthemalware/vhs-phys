@@ -224,6 +224,53 @@ pub struct CameraVideo {
     pub rows: Vec<[Vec<f32>; 3]>,
 }
 
+/// Rows of one frame in a head-amplifier noise stream: the picture's rows, or the guard rows (top
+/// rows, then bottom rows).
+fn rows_per_frame(stream: u64) -> usize {
+    match stream {
+        STREAM_CAMERA => ACTIVE_H,
+        STREAM_CAMERA_GUARD => 2 * GUARD_ROWS,
+        _ => panic!("stream {stream} is not a camera head-amplifier stream"),
+    }
+}
+
+/// The unscaled N(0,1) draws the head amplifier takes for channel `ch` of row `r` (`len` samples) of
+/// frame `n` in `stream` (`STREAM_CAMERA` for a picture row, `STREAM_CAMERA_GUARD` for a guard row,
+/// top rows then bottom rows): first the `len + 2 * DIFF_HALF` draws of the white charge noise, then
+/// one draw per sample for the white current noise, in sample order. How many are drawn never depends
+/// on the picture. A backend that runs the amplifier elsewhere takes these, so that its noise is the
+/// host's sample for sample.
+pub fn head_amp_noise(
+    seed: u64,
+    stream: u64,
+    n: i64,
+    r: usize,
+    ch: usize,
+    len: usize,
+) -> (Vec<f32>, Vec<f32>) {
+    let row_stride = (rows_per_frame(stream) * 3) as u64;
+    let index = (n as u64)
+        .wrapping_mul(row_stride)
+        .wrapping_add((r * 3 + ch) as u64) as i64;
+    let mut rng = Rng::new(seed, stream, index);
+    let charge: Vec<f32> = (0..len + 2 * DIFF_HALF).map(|_| rng.gauss()).collect();
+    let white: Vec<f32> = (0..len).map(|_| rng.gauss()).collect();
+    (charge, white)
+}
+
+/// `head_amp_noise` for scan row `e` of the frame (the guard rows above the picture, the picture, the
+/// guard rows below it): the stream and the row the amplifier takes that scan row from.
+pub fn scan_row_noise(seed: u64, n: i64, e: usize, ch: usize, len: usize) -> (Vec<f32>, Vec<f32>) {
+    if e < GUARD_ROWS {
+        head_amp_noise(seed, STREAM_CAMERA_GUARD, n, e, ch, len)
+    } else if e < GUARD_ROWS + ACTIVE_H {
+        head_amp_noise(seed, STREAM_CAMERA, n, e - GUARD_ROWS, ch, len)
+    } else {
+        // the bottom guard rows follow the top ones in their stream
+        head_amp_noise(seed, STREAM_CAMERA_GUARD, n, e - ACTIVE_H, ch, len)
+    }
+}
+
 /// Camera head amplifier: adds signal shot noise, feedback-resistor thermal noise and rising
 /// FET input-capacitance noise, then applies the delay-compensated analog second-order Butterworth
 /// low-pass band as a symmetric linear-phase FIR.
@@ -283,37 +330,31 @@ impl HeadAmplifier {
 
     /// Noise and band on every row of `sig` (nA in, nA out), for frame `n`.
     pub fn amplify(&self, sig: &mut TargetSignal, n: i64) {
-        self.amplify_rows(&mut sig.rows, n, STREAM_CAMERA, ACTIVE_H);
+        self.amplify_rows(&mut sig.rows, n, STREAM_CAMERA);
     }
 
     /// Noise and band on the guard rows of frame `n` (top rows, then bottom rows), nA in, nA out.
     pub fn amplify_guard(&self, rows: &mut [[Vec<f32>; 3]], n: i64) {
-        self.amplify_rows(rows, n, STREAM_CAMERA_GUARD, 2 * GUARD_ROWS);
+        self.amplify_rows(rows, n, STREAM_CAMERA_GUARD);
     }
 
-    fn amplify_rows(&self, rows: &mut [[Vec<f32>; 3]], n: i64, stream: u64, rows_per_frame: usize) {
-        let row_stride = (rows_per_frame * 3) as u64;
+    fn amplify_rows(&self, rows: &mut [[Vec<f32>; 3]], n: i64, stream: u64) {
         rows.par_iter_mut().enumerate().for_each(|(r, chans)| {
             for (ch, row) in chans.iter_mut().enumerate() {
                 if row.is_empty() {
                     continue;
                 }
-                let index = (n as u64)
-                    .wrapping_mul(row_stride)
-                    .wrapping_add((r * 3 + ch) as u64) as i64;
-                let mut rng = Rng::new(self.seed, stream, index);
+                let len = row.len();
+                let (charge, white) = head_amp_noise(self.seed, stream, n, r, ch, len);
                 // Generate padded white charge noise u = C_in * v so every sample has a full
                 // symmetric differentiator neighbourhood without boundary transients.
-                let len = row.len();
-                let u: Vec<f64> = (0..len + 2 * DIFF_HALF)
-                    .map(|_| rng.gauss() as f64 * self.sigma_u_nc)
-                    .collect();
+                let u: Vec<f64> = charge.iter().map(|&g| g as f64 * self.sigma_u_nc).collect();
                 let mut noisy = Vec::with_capacity(len);
                 for (x, &sample) in row.iter().enumerate() {
                     let i_na = (sample as f64).max(0.0);
                     let s_shot = 2.0 * Q_E * i_na * 1.0e-9 * NA2_PER_A2;
                     let sigma_white = ((s_shot + self.s_fb_na2_hz) * 0.5 * FS_BB).sqrt();
-                    let i_white = rng.gauss() as f64 * sigma_white;
+                    let i_white = white[x] as f64 * sigma_white;
                     let c = DIFF_HALF + x;
                     let mut i_fet = 0.0;
                     for k in 1..=DIFF_HALF {
