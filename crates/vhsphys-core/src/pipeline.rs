@@ -206,6 +206,14 @@ impl Params {
             None => None,
         };
     }
+
+    /// Give the sound built from these parameters every lane of `schedule` that acts on it: the outside world's, and
+    /// those on this deck's supply and transport. These are the lanes of the deck that plays to the viewer; a chain or
+    /// a rack gives them to its last generation only, as its picture does.
+    pub fn attach_sound_lanes(&mut self, schedule: &AutomationSchedule) {
+        self.interference.lanes = InterferenceLanes::from_schedule(schedule, FRAME_RATE).map(Arc::new);
+        self.attach_sound_deck_lanes(schedule);
+    }
 }
 
 /// Parameters plus the objects built from them.

@@ -21,7 +21,7 @@ use vhsphys_core::condition::Condition;
 use vhsphys_core::config;
 use vhsphys_core::consts::MAINS_HZ_DEFAULT;
 use vhsphys_core::frame::Frame;
-use vhsphys_core::interference_params::{InterferenceLanes, MagnetKind, PhoneMode, RadioMod};
+use vhsphys_core::interference_params::{MagnetKind, PhoneMode, RadioMod};
 use vhsphys_core::rack::{Rack, RackPlan, StageParams};
 use vhsphys_core::rf_rate::RfRate;
 use vhsphys_core::signal::Raster;
@@ -443,9 +443,9 @@ trait Engine {
     /// The parameters of every generation: preset, config text, then the `--set` overrides.
     fn generations(preset: &str, text: &str, seed: u64, count: usize, sets: &str) -> Result<Vec<Self::Params>, String>;
     fn chain(stages: Vec<Self::Params>, start: i64) -> Self::Chain;
-    /// Give every generation the outside world's lanes of the schedule, at this engine's frame rate, so that the sound
-    /// processors built from them move the phone, the radio, the mains and the dimmer as the picture does. The last
-    /// generation also takes the lanes on its supply and its transport.
+    /// Give the last generation, the deck that plays to the viewer, the lanes of the schedule that act on its sound (the
+    /// outside world's, and those on its supply and transport), at this engine's frame rate, as the picture's chain gives
+    /// them. Earlier generations take none.
     fn attach_lanes(stages: &mut [Self::Params], schedule: &AutomationSchedule);
     /// Encode a frame to the television signal and decode it again, with no tape and no deck.
     fn bypass(frame: &Frame) -> Frame;
@@ -499,14 +499,8 @@ macro_rules! engine {
             }
 
             fn attach_lanes(stages: &mut [Self::Params], schedule: &AutomationSchedule) {
-                let lanes = InterferenceLanes::from_schedule(schedule, $core::consts::FRAME_RATE).map(std::sync::Arc::new);
-                for p in &mut *stages {
-                    p.interference.lanes = lanes.clone();
-                }
-                // The supply and the transport the deck lanes move are the last generation's: the deck that plays to
-                // the viewer, as the picture's chain gives them.
                 if let Some(last) = stages.last_mut() {
-                    last.attach_sound_deck_lanes(schedule);
+                    last.attach_sound_lanes(schedule);
                 }
             }
 
@@ -936,6 +930,16 @@ fn run_engine<E: Engine>(a: RunArgs, standard: TvStandard, rf_rate: RfRate, text
     pipe.render(Some(&mut chain), &E::bypass)
 }
 
+/// Give the last generation of a rack the lanes of the schedule that act on its sound, at that generation's own frame
+/// rate, as the rack gives its picture. Earlier generations take none.
+fn attach_rack_sound_lanes(stages: &mut [StageParams], schedule: &AutomationSchedule) {
+    match stages.last_mut() {
+        Some(StageParams::L525(p)) => p.attach_sound_lanes(schedule),
+        Some(StageParams::L625(p)) => p.attach_sound_lanes(schedule),
+        None => {}
+    }
+}
+
 /// Run a rack: generations that need not share a raster, joined by the links of the config.
 /// The decoder runs at the first generation's raster and the encoder at the last one's.
 fn run_rack(a: RunArgs, plan: RackPlan) -> Result<()> {
@@ -950,19 +954,9 @@ fn run_rack(a: RunArgs, plan: RackPlan) -> Result<()> {
         None => None,
     };
     let mut stage_params: Vec<StageParams> = plan.stages.iter().map(|s| s.params.clone()).collect();
-    // the sound of each generation moves with the schedule's outside-world lanes; the rack gives its decks their own
+    // the last generation's sound moves with the schedule's lanes, as its picture does; the rack gives its decks their own
     if let Some(schedule) = &automation {
-        for stage in stage_params.iter_mut() {
-            match stage {
-                StageParams::L525(p) => p.interference.lanes = InterferenceLanes::from_schedule(schedule, ntsc::consts::FRAME_RATE).map(std::sync::Arc::new),
-                StageParams::L625(p) => p.interference.lanes = InterferenceLanes::from_schedule(schedule, pal::consts::FRAME_RATE).map(std::sync::Arc::new),
-            }
-        }
-        match stage_params.last_mut() {
-            Some(StageParams::L525(p)) => p.attach_sound_deck_lanes(schedule),
-            Some(StageParams::L625(p)) => p.attach_sound_deck_lanes(schedule),
-            None => {}
-        }
+        attach_rack_sound_lanes(&mut stage_params, schedule);
     }
     let source = PictureFormat::of_raster(stage_params[0].raster());
     // The programme starts at the source frame nearest to `--start`; every generation after
@@ -1645,6 +1639,39 @@ fn main() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn lane_schedule() -> AutomationSchedule {
+        let mut s = AutomationSchedule::new();
+        for name in ["radio_field_vpm", "mains_sag", "tension_error"] {
+            s.set_track(name, vhsphys_core::automation::AutomationTrack::linear_ramp(0.0, 0.0, 60.0, 0.1));
+        }
+        s
+    }
+
+    #[test]
+    fn only_the_last_generation_of_a_chain_hears_the_lanes() {
+        let mut stages = Ntsc525::generations("worn", "", 1, 3, "").unwrap();
+        Ntsc525::attach_lanes(&mut stages, &lane_schedule());
+        for p in &stages[..2] {
+            assert!(p.interference.lanes.is_none() && p.deck.supply.lanes.is_none() && p.mech.tension_lane.is_none(), "an earlier generation");
+        }
+        let last = &stages[2];
+        assert!(last.interference.lanes.is_some() && last.deck.supply.lanes.is_some() && last.mech.tension_lane.is_some(), "the last generation");
+    }
+
+    #[test]
+    fn only_the_last_generation_of_a_rack_hears_the_lanes() {
+        let mut stages: Vec<StageParams> = Ntsc525::generations("worn", "", 1, 2, "").unwrap().into_iter().map(|p| StageParams::L525(Box::new(p))).collect();
+        stages.extend(Pal625::generations("worn", "", 1, 1, "").unwrap().into_iter().map(|p| StageParams::L625(Box::new(p))));
+        attach_rack_sound_lanes(&mut stages, &lane_schedule());
+        for s in &stages[..2] {
+            let StageParams::L525(p) = s else { panic!("the first two are 525-line decks") };
+            assert!(p.interference.lanes.is_none() && p.deck.supply.lanes.is_none() && p.mech.tension_lane.is_none(), "an earlier generation");
+        }
+        let StageParams::L625(p) = &stages[2] else { panic!("the last is a 625-line deck") };
+        assert!(p.interference.lanes.is_some() && p.deck.supply.lanes.is_some() && p.mech.tension_lane.is_some(), "the last generation");
+        assert_eq!(p.deck.supply.lanes.as_deref().unwrap().frame_rate, 25.0, "keyframes are frames of the generation that reads them");
+    }
 
     #[test]
     fn each_engine_runs_at_its_own_frame_rate() {
