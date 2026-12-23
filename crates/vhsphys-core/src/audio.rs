@@ -38,7 +38,7 @@ use super::consts::{switch_time, FIELD_RF, FRAME_RATE, HEAD_SPEED, STANDARD, TRA
 use super::electronics::SupplyParams;
 use super::head::{Controls, HeadParams};
 use super::interference::{audio_add, audio_gain};
-use super::mech::Mech;
+use super::mech::{Mech, TensionLane};
 use super::pipeline::Params;
 use super::tape::{Defect, Kind, Tape};
 use super::tracking::{self, TrackingParams};
@@ -46,6 +46,7 @@ use serde::{Deserialize, Serialize};
 use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::f64::consts::PI;
+use std::sync::Arc;
 
 /// Frames processed per internal step (bounds the scratch memory of one call).
 const CHUNK: usize = 2048;
@@ -62,6 +63,14 @@ const REF_RATE: f64 = 48_000.0;
 const BAND_UM: f64 = 1000.0;
 /// Each of the two stereo tracks is this wide, at the two ends of the band (um).
 const STEREO_TRACK_UM: f64 = 350.0;
+/// The lift of the tape's top edge falls by `1/e` over this distance across the tape (um): the
+/// picture's 5-line decay at the start of its tracks, about 40 um of tape width per line. [est]
+pub const EDGE_DECAY_UM: f64 = 200.0;
+/// Equal strips of a track, each read through its own spacing (midpoint rule, numerical).
+const EDGE_STRIPS: usize = 16;
+/// Spacing of the instants at which a tension lane's edge lift is read (s, numerical); the sound
+/// between two of them is blended.
+const EDGE_GRID_S: f64 = 0.004;
 /// Q of the Butterworth sections.
 const Q_BUTTER: f64 = std::f64::consts::FRAC_1_SQRT_2;
 /// Picture CNR (dB, `heads[*].cnr_db`) and media AM noise at which the hiss level parameters apply.
@@ -265,6 +274,25 @@ fn track_band(c: usize, channels: usize) -> (f64, f64) {
     }
 }
 
+/// Lift (um) of the tape off the head `y_um` from its top edge, when the edge lifts `edge_um`.
+pub fn edge_lift_um(edge_um: f64, y_um: f64) -> f64 {
+    edge_um * (-y_um / EDGE_DECAY_UM).exp()
+}
+
+/// Loss rate of each strip of the track `band` (um from the top edge) with the edge lifted by
+/// `edge_um`, on top of the permanent rate `alpha_static`.
+fn strip_alphas(alpha_static: f64, band: (f64, f64), edge_um: f64, rate: f64, speed: f64) -> [f64; EDGE_STRIPS] {
+    let width = (band.1 - band.0) / EDGE_STRIPS as f64;
+    std::array::from_fn(|j| alpha_static + alpha_of(edge_lift_um(edge_um, band.0 + (j as f64 + 0.5) * width), rate, speed))
+}
+
+/// The spacing loss of one channel's track with the edge lifted by `edge_um`, kept while the
+/// blocks ask for the same lift.
+struct EdgeBank {
+    edge_um: f64,
+    loss: SpacingLoss,
+}
+
 // ---------------------------------------------------------------- processor
 
 /// Per-channel state.
@@ -274,6 +302,9 @@ struct Chan {
     hist_rec: Vec<f32>,
     /// Signal before the spacing-loss FIR.
     hist_z: Vec<f32>,
+    /// Loss filters with the tape's edge lifted: none while it never is, one for a fixed lift,
+    /// two (the ends of a grid interval) under a tension lane.
+    edge: Vec<EdgeBank>,
     /// Hi-Fi recorded signal before the variable delay.
     hifi_hist_rec: Vec<f32>,
     /// Hi-Fi signal before the alignment delay of the spacing-loss filter's length.
@@ -437,6 +468,8 @@ struct Scratch {
     alpha: Vec<f32>,
     cover32: Vec<f32>,
     mag: Vec<f32>,
+    /// Output through the filters of the next edge lift, to blend into `w`.
+    blend: Vec<f32>,
 }
 
 impl Scratch {
@@ -470,6 +503,7 @@ impl Scratch {
             alpha: v32(CHUNK),
             cover32: v32(CHUNK),
             mag: v32(CHUNK),
+            blend: v32(CHUNK),
         }
     }
 }
@@ -489,7 +523,12 @@ pub struct AudioProcessor {
     /// The Hi-Fi tracks (and the tape they share with the linear track).
     fields: HifiFields,
     mech: Mech,
+    /// Spacing loss with the tape's edge flat on the head.
     loss: SpacingLoss,
+    /// Its permanent loss rate.
+    alpha_static: f64,
+    /// The lane that moves the lift of the tape's top edge while the programme plays.
+    tension_lane: Option<Arc<TensionLane>>,
     hum: Hum,
     /// Fields and signals from outside the circuit that reach the audio path.
     itf: InterferenceParams,
@@ -530,7 +569,8 @@ impl AudioProcessor {
         let spacing_um = wear_um + 0.8 * p.tape.rough_um;
         let rate_scale = rate / REF_RATE;
         let half = ((FIR_HALF as f64 * rate_scale).round() as usize).max(FIR_HALF);
-        let loss = SpacingLoss::new(alpha_of(spacing_um, rate, v), half, rate_scale);
+        let alpha_static = alpha_of(spacing_um, rate, v);
+        let loss = SpacingLoss::new(alpha_static, half, rate_scale);
 
         // The playback equaliser boosts the nominal spacing and gap loss up to the corner;
         // that boost is what raises the hiss entering before it.
@@ -556,11 +596,21 @@ impl AudioProcessor {
 
         let max_dev = a.max_delay_ms.max(0.0) * 1e-3;
         let base_delay = (max_dev * rate).ceil() as usize + 2;
+        let edge_um = p.tape.edge_top_um;
+        let tension_lane = p.mech.tension_lane.clone();
+        let banks = if tension_lane.is_some() { 2 } else { usize::from(edge_um > 0.0) };
+        // under a lane the first block that needs a bank rebuilds it for its own lift
+        let built_for = if tension_lane.is_some() { f64::NAN } else { edge_um };
+        let edge_banks = |c: usize| -> Vec<EdgeBank> {
+            let alphas = strip_alphas(alpha_static, track_band(c, channels), edge_um, rate, v);
+            (0..banks).map(|_| EdgeBank { edge_um: built_for, loss: SpacingLoss::with_strips(&alphas, half, rate_scale) }).collect()
+        };
         let chan = (0..channels)
             .map(|c| Chan {
                 alc: Alc::new(a.alc_threshold, a.alc_ratio, a.alc_attack_ms, a.alc_release_ms, rate),
                 hist_rec: vec![],
                 hist_z: vec![],
+                edge: edge_banks(c),
                 hifi_hist_rec: vec![],
                 hifi_hist_z: vec![],
                 hifi_hold: 0.0,
@@ -585,6 +635,8 @@ impl AudioProcessor {
             fields,
             mech: Mech::new(p.mech.clone(), p.seed),
             loss,
+            alpha_static,
+            tension_lane,
             hum: Hum::new(p, rate),
             itf: p.interference.clone(),
             chan,
@@ -888,6 +940,57 @@ impl AudioProcessor {
         self.defect_fields_into(c, k0, len, &mut s).then(|| (s.alpha, s.cover32, s.mag))
     }
 
+    /// Which of `banks` holds the filters for an edge lift of `edge_um`, building them if need
+    /// be in a bank other than the one for `keep_um`. `None` for a flat edge: `self.loss`.
+    fn edge_bank(&self, banks: &mut [EdgeBank], c: usize, edge_um: f64, keep_um: f64) -> Option<usize> {
+        if edge_um <= 0.0 {
+            return None;
+        }
+        if let Some(i) = banks.iter().position(|b| b.edge_um.to_bits() == edge_um.to_bits()) {
+            return Some(i);
+        }
+        let i = banks.iter().position(|b| b.edge_um.to_bits() != keep_um.to_bits()).expect("two banks under a lane");
+        banks[i].loss.set_strips(&strip_alphas(self.alpha_static, track_band(c, self.channels), edge_um, self.rate, self.speed));
+        banks[i].edge_um = edge_um;
+        Some(i)
+    }
+
+    /// Spacing loss of channel `c` for the input samples `k0 .. k0 + w.len()`, with `buf` and
+    /// `dirt` as `SpacingLoss::apply` takes them. Under a tension lane the edge lift is read on a
+    /// grid of instants and the outputs for the two ends of each interval are blended.
+    #[allow(clippy::too_many_arguments)]
+    fn spacing_loss(&self, banks: &mut [EdgeBank], c: usize, k0: i64, buf: &[f32], dirt: Option<(&[f32], &[f32])>, w: &mut [f32], blend: &mut Vec<f32>) {
+        let Some(lane) = &self.tension_lane else {
+            banks.first().map_or(&self.loss, |b| &b.loss).apply(buf, dirt, w);
+            return;
+        };
+        let time = |i: usize| (k0 + i as i64) as f64 / self.rate;
+        let interval = |i: usize| (time(i) / EDGE_GRID_S).floor();
+        let mut a = 0;
+        while a < w.len() {
+            let g = interval(a);
+            let mut b = a + 1;
+            while b < w.len() && interval(b) == g {
+                b += 1;
+            }
+            let t_g = g * EDGE_GRID_S;
+            let (e0, e1) = (lane.edge_top_um_at(t_g), lane.edge_top_um_at((g + 1.0) * EDGE_GRID_S));
+            let i0 = self.edge_bank(banks, c, e0, e1);
+            let i1 = self.edge_bank(banks, c, e1, e0);
+            let part = dirt.map(|(e, cover)| (&e[a..b], &cover[a..b]));
+            i0.map_or(&self.loss, |i| &banks[i].loss).apply(&buf[a..], part, &mut w[a..b]);
+            if i1 != i0 {
+                refill(blend, b - a, 0.0);
+                i1.map_or(&self.loss, |i| &banks[i].loss).apply(&buf[a..], part, blend);
+                for (j, (o, next)) in w[a..b].iter_mut().zip(blend.iter()).enumerate() {
+                    let f = ((time(a + j) - t_g) / EDGE_GRID_S) as f32;
+                    *o = (1.0 - f) * *o + f * next;
+                }
+            }
+            a = b;
+        }
+    }
+
     fn chunk(&mut self, x: &[f32], n0: i64, out: &mut [f32]) {
         let ch = self.channels;
         let len = out.len() / ch;
@@ -1000,7 +1103,7 @@ impl AudioProcessor {
                 st.hifi_hist_rec.copy_from_slice(&s.buf_rec_hifi[len..]);
             }
 
-            // 3. spacing loss and dropouts, centred on the sample `half` back. The Hi-Fi
+            // 3. spacing loss (with the edge lift) and dropouts, centred on the sample `half` back. The Hi-Fi
             //    carriers are on the helical tracks, so the audio band's defects and the audio
             //    head's spacing do not touch them; they only keep the same delay.
             s.buf.clear();
@@ -1009,7 +1112,7 @@ impl AudioProcessor {
             let half = self.loss.half;
             let dirty = self.defect_fields_into(c, n0 - half as i64, len, &mut s);
             let dirt = if dirty { Some((&s.alpha[..], &s.cover32[..])) } else { None };
-            self.loss.apply(&s.buf, dirt, &mut s.w);
+            self.spacing_loss(&mut st.edge, c, n0 - half as i64, &s.buf, dirt, &mut s.w, &mut s.blend);
             if dirty {
                 s.w.iter_mut().zip(&s.mag).for_each(|(a, m)| *a *= m);
             }
@@ -1129,6 +1232,35 @@ mod tests {
             }
         }
         assert_eq!(spacing_taps(0.0, 4), vec![0., 0., 0., 0., 1., 0., 0., 0., 0.]);
+    }
+
+    #[test]
+    fn the_strip_filters_follow_the_width_average_of_the_edge_loss() {
+        let (fs, speed) = (48_000.0, params("pristine", 1).speed.tape_speed_m_s());
+        let alpha_static = alpha_of(0.1, fs, speed);
+        for band in [track_band(0, 1), track_band(0, 2), track_band(1, 2)] {
+            for edge in [0.2, 0.5, 1.0, 1.4] {
+                let bank = SpacingLoss::with_strips(&strip_alphas(alpha_static, band, edge, fs, speed), FIR_HALF, 1.0);
+                // the filter's impulse response
+                let mut impulse = vec![0.0f32; 4 * FIR_HALF + 1];
+                impulse[2 * FIR_HALF] = 1.0;
+                let mut h = vec![0.0f32; 2 * FIR_HALF + 1];
+                bank.apply(&impulse, None, &mut h);
+                for step in 0..=16 {
+                    let f = 0.4 * fs * step as f64 / 16.0;
+                    let w = 2.0 * PI * f / fs;
+                    let points = 4000;
+                    let sum: f64 = (0..points)
+                        .map(|j| {
+                            let y = band.0 + (j as f64 + 0.5) * (band.1 - band.0) / points as f64;
+                            (-(alpha_static + alpha_of(edge_lift_um(edge, y), fs, speed)) * w).exp()
+                        })
+                        .sum();
+                    let (got, want) = (fir_gain_db(&h, f, fs), db(sum / points as f64));
+                    assert!((got - want).abs() < 1.5, "band {band:?}, edge {edge} um at {f} Hz: {got:.2} vs {want:.2} dB");
+                }
+            }
+        }
     }
 
     #[test]

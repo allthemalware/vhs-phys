@@ -136,9 +136,19 @@ While Hi-Fi plays, there is no level control or tape saturation; the path takes 
 | `audio.head_switch_buzz` | `0.002` | Amplitude of the field-rate head-switch buzz (-54 dB, decays in 0.4 ms) |
 | `audio.hifi_tracking_threshold_um` | `18.0` | Equivalent SP tracking offset setting the Hi-Fi carrier threshold (same fraction at LP/EP) |
 
+## Tape-edge lift
+
+The linear audio track sits in the 1000 um band at the tape's top edge, where a stretched or slack tape lifts off the head (`tape.edge_top_um`, the same value the picture uses). The lift is extra head-to-tape spacing that falls off across the band: `lift(y) = E * exp(-y / EDGE_DECAY_UM)`, with `y` the distance from the top edge, `E` the lift at the edge and `EDGE_DECAY_UM = 200` um (`[est]`).
+
+Each strip of a track reads through its own spacing and the head sums them, so the track's spacing response is the average over its width. It is taken over 16 equal strips at their centres: `H(f) = (1/16) * sum_j exp(-2 pi f (d_s + lift(y_j)) / v)`, where `d_s` is the static spacing from wear and roughness. The mono track reads `y` from 0 to 1000 um, stereo channel 0 (outer) from 0 to 350 um and channel 1 (inner) from 650 to 1000 um. At SP an edge lift of 1 um costs a mono track about 2 dB at 8 kHz and the outer stereo track about 6 dB, the inner one well under 1 dB.
+
+Defects sit on top of the edge lift: each node of the defect filter bank is the same strip average with the node's extra loss added to every strip. This treats a defect as covering the same fraction of every strip.
+
+Without a tension lane, `E` is fixed for the whole run. With one, `E` follows the lane: it is read on a 4 ms grid of absolute times, and where it differs between two grid points the outputs of their two filters are cross-faded linearly. Where the lift is zero the plain spacing filter is used. The Hi-Fi carriers are on the helical tracks and take no loss from this model; the fallback to the linear track does.
+
 ## Limits
 
-Defects in the tape's video area (creases, edge curl) do not reach the audio band. Dropouts on the wide mono track are shallow: a disc of at most 800 um across covers at
+Creases in the tape's video area do not reach the audio band. Dropouts on the wide mono track are shallow: a disc of at most 800 um across covers at
 most 0.8 of the 1000 um band, so the highs fall by about 4 dB at best. The loss filter is a 49-tap approximation of the exponential (at 48 kHz; the same length in time at other rates): within about 1.5 dB for lifts up to 1.4 um at SP, understating the low-frequency loss of deeper ones. The SMPS ripple (38 kHz) is
 above the audio band and is not coupled. The Hi-Fi path has no output filter (a deck's is about 20 kHz), so at sample rates above
 48 kHz it passes the input and the FM noise up to the Nyquist frequency.

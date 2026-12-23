@@ -149,6 +149,7 @@ Only `[est]` items and items that a source explicitly leaves unmeasured (includi
 | Shielding of the linear audio head against stray mains fields | not modelled (no shield: 15 uT at the head reads about -5 dBFS of hum with `head_emf_v_per_ut_hz = 9.5e-8` and `audio_head_ref_v = 1.0e-4`) | `audio_add` in `crates/vhsphys-core/src/interference.rs`; Tayp's presets use 0.2 to 1.2 uT | VHS deck with its audio/control head in place: hum at the line output (dBFS, against a reference-level tone) under a calibrated 50/60 Hz field (uT) across the head, with and without its shield can | Level of stray-field hum in the sound |
 | Hi-Fi output filter | not modelled (the Hi-Fi path passes everything up to the Nyquist frequency) | `crates/vhsphys-core/src/audio.rs` (`docs/AUDIO.md`) | VHS Hi-Fi deck: frequency response of the line output above 15 kHz (corner and slope of the filter after the FM demodulator) | Hi-Fi bandwidth at host rates above 48 kHz |
 | Hi-Fi audio noise floor, dropout hold, recovery, and crossfade | `HIFI_NOISE_RMS = 1.0e-4`, `HIFI_HOLD_MAX_S = 0.002`, `HIFI_RECOVER_FIELDS = 30`, `HIFI_XFADE_S = 0.005` | `crates/vhsphys-core/src/audio.rs` (`docs/AUDIO.md`) | VHS Hi-Fi deck: uncompanded FM carrier noise floor (dBFS), maximum dropout hold duration (ms), linear fallback recovery time (fields), and crossfade duration (ms) | Hi-Fi noise floor and dropout switching clicks/mutes |
+| Tape-edge lift profile across the linear audio band | `EDGE_DECAY_UM = 200` um (exponential) | `EDGE_DECAY_UM` in `crates/vhsphys-core/src/audio.rs` | profile of the lift of a stretched and of a slack VHS tape off a stationary head across the top 1.5 mm (optical or capacitive), or the 8 kHz level on each stereo track at nominal and slack tension | high-frequency loss of the linear sound with tape stretch and slack tension, and the difference between the stereo channels |
 
 ## PAL
 
@@ -183,7 +184,7 @@ Only `[est]` items and items that a source explicitly leaves unmeasured (includi
 - `crates/vhsphys-core/src/head.rs`: Media AM noise bandwidth and gain factor, pole-face contour echo low-band corner, readback pulse support.
 - `crates/vhsphys-core/src/mech.rs`: Time-base error frequency bands, drum eccentricity harmonics and scale factor.
 - `crates/vhsphys-core/src/decode.rs`: Sync separator thresholds and search range, back-porch clamp gate, colour killer threshold and ACC/APC loop smoothing.
-- `crates/vhsphys-core/src/audio.rs`: Linear audio `AudioParams` (ALC, saturation, bias coupling, low-cut, gap, spacing, wow/flutter, hum), Hi-Fi audio noise floor/dropout hold/recovery/crossfade.
+- `crates/vhsphys-core/src/audio.rs`: Linear audio `AudioParams` (ALC, saturation, bias coupling, low-cut, gap, spacing, wow/flutter, hum), Hi-Fi audio noise floor/dropout hold/recovery/crossfade, tape-edge lift decay across the linear track (`EDGE_DECAY_UM`).
 - `crates/vhsphys-core/src/consts_pal.rs`: PAL luma pre-emphasis ratio, PAL white and dark clip levels, PAL head switch lead, PAL LP slow-speed sub-emphasis rules.
 - `crates/vhsphys-core/src/interference_params.rs`: Head ferrite core magnetic coupling, outside-world EMI coupling constants (all 21 `Coupling` fields), CRT tube depth/deflection distance/stripe pitch.
 - `docs/CAMERA.md`: Sb2S3 burn-in lamp irradiance (`3500x` peak white).

@@ -107,6 +107,7 @@ fn the_sound_flutters_with_the_lane() {
     let moved = condition(0.7).to_params(SEED);
     let mut target = p.clone();
     target.mech.tension_ns = moved.mech.tension_ns;
+    target.tape.edge_top_um = moved.tape.edge_top_um;
     let x = tone(3000.0, 3.0);
     let plain = AudioProcessor::new(&p, RATE, 1).process(&x, 0);
     let lane = AudioProcessor::new(&with_lane(&p, AutomationTrack::constant(0.9)), RATE, 1).process(&x, 0);

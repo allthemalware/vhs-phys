@@ -104,24 +104,29 @@ pub fn alpha_of(d_um: f64, rate: f64, speed_m_s: f64) -> f64 {
 /// to unit gain at DC. (The impulse response of that spectrum is a Lorentzian, the same
 /// kernel as the picture's head pulse.)
 pub fn spacing_taps(alpha: f64, half: usize) -> Vec<f32> {
-    let n_taps = 2 * half + 1;
+    let mut h = vec![0.0f64; 2 * half + 1];
+    spacing_taps_into(alpha, &mut h);
+    h.into_iter().map(|v| v as f32).collect()
+}
+
+/// `spacing_taps` in double precision, filling the `2 * half + 1` values of `h`.
+fn spacing_taps_into(alpha: f64, h: &mut [f64]) {
+    let half = h.len() / 2;
     if alpha < 1e-9 {
-        let mut h = vec![0.0f32; n_taps];
+        h.fill(0.0);
         h[half] = 1.0;
-        return h;
+        return;
     }
-    let mut h: Vec<f64> = (0..n_taps)
-        .map(|j| {
-            let n = j as f64 - half as f64;
-            let sign = if (j as i64 - half as i64) % 2 == 0 { 1.0 } else { -1.0 };
-            let lorentz = alpha * (1.0 - sign * (-alpha * PI).exp()) / (alpha * alpha + n * n) / PI;
-            let window = 0.5 * (1.0 + (PI * n / (half as f64 + 1.0)).cos());
-            lorentz * window
-        })
-        .collect();
+    let tail = (-alpha * PI).exp();
+    for (j, v) in h.iter_mut().enumerate() {
+        let n = j as f64 - half as f64;
+        let sign = if (j as i64 - half as i64) % 2 == 0 { 1.0 } else { -1.0 };
+        let lorentz = alpha * (1.0 - sign * tail) / (alpha * alpha + n * n) / PI;
+        let window = 0.5 * (1.0 + (PI * n / (half as f64 + 1.0)).cos());
+        *v = lorentz * window;
+    }
     let sum: f64 = h.iter().sum();
     h.iter_mut().for_each(|v| *v /= sum);
-    h.into_iter().map(|v| v as f32).collect()
 }
 
 #[inline]
@@ -145,6 +150,9 @@ pub struct SpacingLoss {
     /// Extra `alpha` of each node.
     nodes: Vec<f64>,
     taps: Vec<Vec<f32>>,
+    /// Room to build a strip profile's filters in: one strip's taps and their mean.
+    strip: Vec<f64>,
+    mean: Vec<f64>,
 }
 
 impl SpacingLoss {
@@ -158,7 +166,31 @@ impl SpacingLoss {
             a *= ALPHA_RATIO;
         }
         let taps = nodes.iter().map(|e| spacing_taps(alpha_static + e, half)).collect();
-        Self { half, nodes, taps }
+        let room = vec![0.0; 2 * half + 1];
+        Self { half, nodes, taps, strip: room.clone(), mean: room }
+    }
+
+    /// `new` for a head whose track sits at a different spacing from strip to strip: `alphas`
+    /// is the permanent loss rate of each of the equally wide strips.
+    pub fn with_strips(alphas: &[f64], half: usize, scale: f64) -> Self {
+        let mut bank = Self::new(0.0, half, scale);
+        bank.set_strips(alphas);
+        bank
+    }
+
+    /// Rebuild the filters for other strips, without allocating. The head sums what its strips
+    /// read, and a filter is linear in its spectrum, so each node is the mean of the strips'
+    /// filters, each with the node's extra loss.
+    pub fn set_strips(&mut self, alphas: &[f64]) {
+        let share = 1.0 / alphas.len() as f64;
+        for (taps, extra) in self.taps.iter_mut().zip(&self.nodes) {
+            self.mean.fill(0.0);
+            for alpha in alphas {
+                spacing_taps_into(alpha + extra, &mut self.strip);
+                self.mean.iter_mut().zip(&self.strip).for_each(|(m, v)| *m += share * v);
+            }
+            taps.iter_mut().zip(&self.mean).for_each(|(t, m)| *t = *m as f32);
+        }
     }
 
     /// `x` holds `2 * half` past samples followed by the new ones; `out` gets one value per

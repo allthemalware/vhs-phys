@@ -150,8 +150,8 @@ fn tension_rms(tension_ns: f64) -> f64 {
     tension_ns * 1e-9
 }
 
-/// The tension lane read at any instant, for the transport error that is not cut into tracks (the
-/// flutter of the linear sound track). The picture takes its tension per track from the schedule.
+/// The tension lane read at any instant, for what is not cut into tracks (the flutter and the
+/// edge lift of the linear sound track). The picture takes its tension per track from the schedule.
 #[derive(Clone, Debug)]
 pub struct TensionLane {
     /// Frames per second of the track's keyframes.
@@ -173,6 +173,12 @@ impl TensionLane {
     pub fn tension_ns_at(&self, t: f64) -> f64 {
         let lane = self.track.value_at(t * self.frame_rate).unwrap_or(0.0);
         self.knobs.tension_moved(&self.configured, lane).tension_ns
+    }
+
+    /// Lift of the tape's top edge (um) at time `t` (s): the knob moved by the lane.
+    pub fn edge_top_um_at(&self, t: f64) -> f64 {
+        let lane = self.track.value_at(t * self.frame_rate).unwrap_or(0.0);
+        self.knobs.tension_moved(&self.configured, lane).edge_top_um
     }
 }
 
