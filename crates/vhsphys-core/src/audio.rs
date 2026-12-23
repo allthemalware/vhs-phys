@@ -35,6 +35,7 @@ use crate::interference_params::InterferenceParams;
 use crate::tape_audio::{alpha_of, read_delayed, saturate, Alc, NoiseGen, SpacingLoss};
 use crate::standard::TvStandard;
 use super::consts::{switch_time, FIELD_RF, FRAME_RATE, HEAD_SPEED, STANDARD, TRACK_PITCH_UM};
+use super::electronics::SupplyParams;
 use super::head::{Controls, HeadParams};
 use super::interference::{audio_add, audio_gain};
 use super::mech::Mech;
@@ -196,25 +197,32 @@ impl Default for AudioParams {
 /// with its harmonics (more of them for peaky ripple), as sinusoids of absolute time.
 struct Hum {
     rate: f64,
-    /// (frequency Hz, amplitude, phase rad)
+    /// (frequency Hz, amplitude, phase rad); with `moving`, (harmonic of the mains, amplitude
+    /// relative to the second harmonic, phase rad)
     lines: Vec<(f64, f64, f64)>,
+    /// The supply when lanes move its level and frequency while the clip plays, and the hum
+    /// amplitude per IRE.
+    moving: Option<(SupplyParams, f64)>,
 }
 
 impl Hum {
     fn new(p: &Params, rate: f64) -> Self {
         let (s, a) = (&p.deck.supply, &p.audio);
+        let moving = s.lanes.is_some().then(|| (s.clone(), a.hum_per_ire));
         let mut lines = vec![];
-        if s.mains_hz > 0.0 && s.hum_ire > 0.0 {
+        // a sag lane can raise the ripple from nothing, so the knob's level does not rule out hum
+        if s.mains_hz > 0.0 && (moving.is_some() || s.hum_ire > 0.0) {
             let amp = s.hum_ire * a.hum_per_ire;
             let peaky = s.ripple_peakiness.clamp(0.0, 1.0);
             for (k, (harmonic, rel)) in [(1.0, a.hum_fundamental), (2.0, 1.0), (4.0, 0.5 * peaky), (6.0, 0.25 * peaky)].into_iter().enumerate() {
                 let f = harmonic * s.mains_hz;
                 if f < rate / 2.0 && rel > 0.0 {
-                    lines.push((f, amp * rel, harmonic * s.phase + 0.9 * k as f64));
+                    let ph = harmonic * s.phase + 0.9 * k as f64;
+                    lines.push(if moving.is_some() { (harmonic, rel, ph) } else { (f, amp * rel, ph) });
                 }
             }
         }
-        Self { rate, lines }
+        Self { rate, lines, moving }
     }
 
     /// Hum for samples `k0 .. k0 + out.len()`. Each sample is taken from its absolute index,
@@ -222,6 +230,20 @@ impl Hum {
     /// where the host splits the stream.
     fn fill(&self, k0: i64, out: &mut [f64]) {
         out.iter_mut().for_each(|v| *v = 0.0);
+        if let Some((supply, per_ire)) = &self.moving {
+            if self.lines.is_empty() {
+                return;
+            }
+            for (i, o) in out.iter_mut().enumerate() {
+                let t = (k0 + i as i64) as f64 / self.rate;
+                let amp = supply.ripple_ire_at(t).0 * per_ire;
+                // the ripple's angle runs at twice the mains, so half of it is the mains itself,
+                // and it stays continuous while the frequency moves
+                let mains = (supply.hum_angle_at(t) - supply.phase) / 2.0;
+                *o = self.lines.iter().map(|&(harmonic, rel, ph)| amp * rel * (harmonic * mains + ph).sin()).sum();
+            }
+            return;
+        }
         for &(f, amp, ph) in &self.lines {
             for (i, o) in out.iter_mut().enumerate() {
                 let k = k0 + i as i64;
