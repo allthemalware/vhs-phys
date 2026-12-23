@@ -23,7 +23,7 @@ use super::format::TapeSpeed;
 use super::head::*;
 use super::interference::{head_signal_gain, rf_pickup_add};
 use crate::interference_params::{InterferenceLanes, InterferenceParams, MagnetKind};
-use super::mech::{Mech, MechParams, MechTerms};
+use super::mech::{Mech, MechParams, MechTerms, TensionLane};
 use super::record::*;
 use crate::rng::Rng;
 use super::tape::{Tape, TapeParams};
@@ -182,6 +182,29 @@ impl Default for Params {
             transport_knobs: None,
             supply_knobs: None,
         }
+    }
+}
+
+impl Params {
+    /// Give the sound built from these parameters the lanes of `schedule` on this deck's supply (the mains sag and
+    /// frequency) and transport (the tension error), at this engine's frame rate. Each is `None` when the schedule
+    /// has no such track, or when these parameters did not come from a condition: the lanes move a condition's knobs.
+    pub fn attach_sound_deck_lanes(&mut self, schedule: &AutomationSchedule) {
+        self.deck.supply.lanes = match &self.supply_knobs {
+            Some(knobs) => SupplyLanes::from_schedule(knobs.clone(), schedule, FRAME_RATE).map(Arc::new),
+            None => None,
+        };
+        let configured = TensionTerms {
+            edge_top_um: self.tape.edge_top_um,
+            edge_bottom_um: self.tape.edge_bottom_um,
+            tension_ns: self.mech.tension_ns,
+            flag_us: self.mech.flag_us,
+            switch_us: self.mech.switch_us,
+        };
+        self.mech.tension_lane = match &self.transport_knobs {
+            Some(knobs) => TensionLane::from_schedule(knobs.clone(), configured, schedule, FRAME_RATE).map(Arc::new),
+            None => None,
+        };
     }
 }
 
