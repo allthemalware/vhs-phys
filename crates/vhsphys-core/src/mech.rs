@@ -25,6 +25,9 @@ use super::consts::*;
 use super::head::{Controls, STRIDE};
 use crate::rng::{hash3, Rng};
 use std::f64::consts::PI;
+use std::sync::Arc;
+use super::condition::{TensionTerms, TransportKnobs};
+use crate::automation::{AutomationSchedule, AutomationTrack};
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
@@ -49,6 +52,9 @@ pub struct MechParams {
     /// Head-switch error at the end of the track: amplitude (us) and decay (lines).
     pub switch_us: f64,
     pub switch_lines: f64,
+    /// The tension lane the sound's flutter reads. Never read from or written to a configuration file.
+    #[serde(skip)]
+    pub tension_lane: Option<Arc<TensionLane>>,
 }
 
 impl MechParams {
@@ -73,6 +79,7 @@ impl Default for MechParams {
             flag_lines: 6.0,
             switch_us: 0.3,
             switch_lines: 2.0,
+            tension_lane: None,
         }
     }
 }
@@ -143,6 +150,32 @@ fn tension_rms(tension_ns: f64) -> f64 {
     tension_ns * 1e-9
 }
 
+/// The tension lane read at any instant, for the transport error that is not cut into tracks (the
+/// flutter of the linear sound track). The picture takes its tension per track from the schedule.
+#[derive(Clone, Debug)]
+pub struct TensionLane {
+    /// Frames per second of the track's keyframes.
+    pub frame_rate: f64,
+    pub knobs: TransportKnobs,
+    /// The terms the parameters were built with: the knob's, plus whatever was configured on top.
+    pub configured: TensionTerms,
+    pub track: AutomationTrack,
+}
+
+impl TensionLane {
+    /// The lane a schedule holds under `tension_error`, or `None` when it holds none.
+    pub fn from_schedule(knobs: TransportKnobs, configured: TensionTerms, schedule: &AutomationSchedule, frame_rate: f64) -> Option<Self> {
+        let track = schedule.get_track("tension_error").filter(|t| !t.is_empty()).cloned()?;
+        Some(Self { frame_rate, knobs, configured, track })
+    }
+
+    /// Rms of the tape-path resonance (ns) at time `t` (s): the knob moved by the lane.
+    pub fn tension_ns_at(&self, t: f64) -> f64 {
+        let lane = self.track.value_at(t * self.frame_rate).unwrap_or(0.0);
+        self.knobs.tension_moved(&self.configured, lane).tension_ns
+    }
+}
+
 pub struct Mech {
     p: MechParams,
     seed: u64,
@@ -196,7 +229,11 @@ impl Mech {
 
     /// Faster transport error: the tape-path resonance and stick-slip scrape, seconds.
     pub fn flutter(&self, t: f64) -> f64 {
-        self.tension.value_at(t) + self.stick.value_at(t)
+        let tension = match self.p.tension_lane.as_deref() {
+            Some(lane) => self.tension.value_with(&self.tension.amplitudes(tension_rms(lane.tension_ns_at(t))), t),
+            None => self.tension.value_at(t),
+        };
+        tension + self.stick.value_at(t)
     }
 
     fn line_node(&self, l: i64) -> f64 {
