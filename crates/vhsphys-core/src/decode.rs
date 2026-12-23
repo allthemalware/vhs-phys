@@ -391,7 +391,9 @@ pub fn decode_planes(k: i64, view: &StreamView, p: &DecodeParams, itf: &Interfer
             let g_max = p.acc_max_gain.ln();
             let g_meas = (p.burst_nominal / bmag.max(1e-9)).ln().min(g_max);
             if j == 0 {
-                phi_s = wrap(phi);
+                // Without a burst on the field's first line the phase detector has nothing to compare, so the loop
+                // starts at its reference phase; the angle of the missing burst would be the angle of noise.
+                phi_s = if killed { 0.0 } else { wrap(phi) };
                 freq_s = 0.0;
                 g_s = g_meas;
             } else {
