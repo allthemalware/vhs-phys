@@ -137,7 +137,10 @@ vhsphys run input.mp4 output.mp4 --preset worn --audio none --frames 120 --backe
 | `--backend gpu` | 24.0 fps | 10.0 s | 20.5 s |
 
 (240 frames, measured 2026-12-10 with the `SHADER_F64` kernels; on 2026-11-15 the card ran at
-19.9 fps.) The whole chain from frame encode to the picture tube runs on the card; the line lock
+19.9 fps.) On 2026-12-24, after the card's AGC follower was made to take the CPU's exact steps
+(which closed the last gap on `worn`: every frame within 80 dB of the CPU), the same 240 frames ran
+at 17.4 fps on the card and 20.0 fps on the CPU with all eight threads: on this machine the card
+is now a little slower than the CPU, and leaves the CPU free. The whole chain from frame encode to the picture tube runs on the card; the line lock
 of the decoder runs on the host. The head's noise is drawn on the host by the same generator the
 CPU path uses and mixed on the card, so the two backends agree with noise on: on 60 frames, CPU
 against GPU is 87.1 dB PSNR on `worn` (worst frame 67.7 dB) and 87.8 dB on `pristine`. A camera
