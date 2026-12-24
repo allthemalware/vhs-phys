@@ -105,12 +105,18 @@ pub fn alpha_of(d_um: f64, rate: f64, speed_m_s: f64) -> f64 {
 /// kernel as the picture's head pulse.)
 pub fn spacing_taps(alpha: f64, half: usize) -> Vec<f32> {
     let mut h = vec![0.0f64; 2 * half + 1];
-    spacing_taps_into(alpha, &mut h);
+    spacing_taps_into(alpha, &spacing_window(half), &mut h);
     h.into_iter().map(|v| v as f32).collect()
 }
 
-/// `spacing_taps` in double precision, filling the `2 * half + 1` values of `h`.
-fn spacing_taps_into(alpha: f64, h: &mut [f64]) {
+/// The raised-cosine window over the `2 * half + 1` taps of a spacing-loss filter.
+fn spacing_window(half: usize) -> Vec<f64> {
+    (0..2 * half + 1).map(|j| 0.5 * (1.0 + (PI * (j as f64 - half as f64) / (half as f64 + 1.0)).cos())).collect()
+}
+
+/// `spacing_taps` in double precision, filling the `2 * half + 1` values of `h`. `window` is
+/// `spacing_window` of the same `half`.
+fn spacing_taps_into(alpha: f64, window: &[f64], h: &mut [f64]) {
     let half = h.len() / 2;
     if alpha < 1e-9 {
         h.fill(0.0);
@@ -118,11 +124,10 @@ fn spacing_taps_into(alpha: f64, h: &mut [f64]) {
         return;
     }
     let tail = (-alpha * PI).exp();
-    for (j, v) in h.iter_mut().enumerate() {
+    for (j, (v, window)) in h.iter_mut().zip(window).enumerate() {
         let n = j as f64 - half as f64;
         let sign = if (j as i64 - half as i64) % 2 == 0 { 1.0 } else { -1.0 };
         let lorentz = alpha * (1.0 - sign * tail) / (alpha * alpha + n * n) / PI;
-        let window = 0.5 * (1.0 + (PI * n / (half as f64 + 1.0)).cos());
         *v = lorentz * window;
     }
     let sum: f64 = h.iter().sum();
@@ -153,6 +158,12 @@ pub struct SpacingLoss {
     /// Room to build a strip profile's filters in: one strip's taps and their mean.
     strip: Vec<f64>,
     mean: Vec<f64>,
+    /// `spacing_window(half)`, which every build of every node shares.
+    window: Vec<f64>,
+    /// The strips of the last rebuild, to build the nodes above 0 from when dirt first needs them.
+    alphas: Vec<f64>,
+    /// Whether the nodes above 0 match the last rebuild.
+    dirt_nodes_current: bool,
 }
 
 impl SpacingLoss {
@@ -167,7 +178,7 @@ impl SpacingLoss {
         }
         let taps = nodes.iter().map(|e| spacing_taps(alpha_static + e, half)).collect();
         let room = vec![0.0; 2 * half + 1];
-        Self { half, nodes, taps, strip: room.clone(), mean: room }
+        Self { half, nodes, taps, strip: room.clone(), mean: room, window: spacing_window(half), alphas: vec![], dirt_nodes_current: true }
     }
 
     /// `new` for a head whose track sits at a different spacing from strip to strip: `alphas`
@@ -182,11 +193,41 @@ impl SpacingLoss {
     /// read, and a filter is linear in its spectrum, so each node is the mean of the strips'
     /// filters, each with the node's extra loss.
     pub fn set_strips(&mut self, alphas: &[f64]) {
-        let share = 1.0 / alphas.len() as f64;
-        for (taps, extra) in self.taps.iter_mut().zip(&self.nodes) {
+        self.set_clean_strips(alphas);
+        self.build_dirt_nodes();
+    }
+
+    /// `set_strips` for node 0 alone, which is all a stretch without dirt reads. The other nodes
+    /// are stale until `build_dirt_nodes`. Allocates only if there are more strips than before.
+    pub(crate) fn set_clean_strips(&mut self, alphas: &[f64]) {
+        self.alphas.clear();
+        self.alphas.extend_from_slice(alphas);
+        self.dirt_nodes_current = false;
+        self.build_nodes(0, 1);
+    }
+
+    /// Bring the nodes above 0 up to the strips of the last rebuild, if they are not there.
+    pub(crate) fn build_dirt_nodes(&mut self) {
+        if !self.dirt_nodes_current {
+            self.build_nodes(1, self.nodes.len());
+            self.dirt_nodes_current = true;
+        }
+    }
+
+    /// Whether `apply` reads the dirt filters for a sample with extra loss rate `e` and covered
+    /// fraction `cover`. A NaN counts as dirt.
+    #[inline]
+    pub(crate) fn is_dirty(e: f32, cover: f32) -> bool {
+        !(e as f64 <= 0.0 || cover <= 0.0)
+    }
+
+    /// Build the filters of nodes `from .. to` from the stored strips.
+    fn build_nodes(&mut self, from: usize, to: usize) {
+        let share = 1.0 / self.alphas.len() as f64;
+        for (taps, extra) in self.taps[from..to].iter_mut().zip(&self.nodes[from..to]) {
             self.mean.fill(0.0);
-            for alpha in alphas {
-                spacing_taps_into(alpha + extra, &mut self.strip);
+            for alpha in &self.alphas {
+                spacing_taps_into(alpha + extra, &self.window, &mut self.strip);
                 self.mean.iter_mut().zip(&self.strip).for_each(|(m, v)| *m += share * v);
             }
             taps.iter_mut().zip(&self.mean).for_each(|(t, m)| *t = *m as f32);
@@ -203,10 +244,12 @@ impl SpacingLoss {
         for (i, o) in out.iter_mut().enumerate() {
             let win = &x[i..i + len];
             let clean = dot(&self.taps[0], win);
-            let (e, cover) = dirt.map_or((0.0, 0.0), |(e, c)| (e[i] as f64, c[i]));
-            *o = if e <= 0.0 || cover <= 0.0 {
+            let (e, cover) = dirt.map_or((0.0, 0.0), |(e, c)| (e[i], c[i]));
+            *o = if !Self::is_dirty(e, cover) {
                 clean
             } else {
+                debug_assert!(self.dirt_nodes_current, "dirt read before its filters were built");
+                let e = e as f64;
                 let j = match self.nodes.iter().position(|n| *n > e) {
                     None => self.nodes.len() - 1,
                     Some(j) => j - 1,

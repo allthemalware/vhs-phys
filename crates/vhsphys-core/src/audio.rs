@@ -942,6 +942,7 @@ impl AudioProcessor {
 
     /// Which of `banks` holds the filters for an edge lift of `edge_um`, building them if need
     /// be in a bank other than the one for `keep_um`. `None` for a flat edge: `self.loss`.
+    /// A rebuilt bank has only its clean filter; `spacing_loss` builds the rest where dirt is.
     fn edge_bank(&self, banks: &mut [EdgeBank], c: usize, edge_um: f64, keep_um: f64) -> Option<usize> {
         if edge_um <= 0.0 {
             return None;
@@ -950,7 +951,7 @@ impl AudioProcessor {
             return Some(i);
         }
         let i = banks.iter().position(|b| b.edge_um.to_bits() != keep_um.to_bits()).expect("two banks under a lane");
-        banks[i].loss.set_strips(&strip_alphas(self.alpha_static, track_band(c, self.channels), edge_um, self.rate, self.speed));
+        banks[i].loss.set_clean_strips(&strip_alphas(self.alpha_static, track_band(c, self.channels), edge_um, self.rate, self.speed));
         banks[i].edge_um = edge_um;
         Some(i)
     }
@@ -978,6 +979,11 @@ impl AudioProcessor {
             let i0 = self.edge_bank(banks, c, e0, e1);
             let i1 = self.edge_bank(banks, c, e1, e0);
             let part = dirt.map(|(e, cover)| (&e[a..b], &cover[a..b]));
+            if part.is_some_and(|(e, cover)| e.iter().zip(cover).any(|(&e, &cover)| SpacingLoss::is_dirty(e, cover))) {
+                for i in [i0, i1].into_iter().flatten() {
+                    banks[i].loss.build_dirt_nodes();
+                }
+            }
             i0.map_or(&self.loss, |i| &banks[i].loss).apply(&buf[a..], part, &mut w[a..b]);
             if i1 != i0 {
                 refill(blend, b - a, 0.0);
