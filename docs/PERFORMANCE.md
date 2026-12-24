@@ -116,4 +116,6 @@ Each candidate below would change the output and needs a check that the result s
 3. Opposite-azimuth neighbour tracks at reduced bandwidth: about 9 %.
 4. The supply hum by rotating phasors: a few percent with the `worn` preset.
 
+A candidate is checked with `crates/vhsphys-core/examples/speed_reference.rs`: run `cargo run --release -p vhsphys-core --example speed_reference -- save DIR` on main, then `... -- compare DIR` on the candidate's build, with `DIR` outside the repository. For each of its ten decks the comparison gives the differences in the deck's luma (rms, 99.9th percentile and maximum in IRE, lines changed by more than 0.5 IRE), colour-under and head RF (relative to the reference's rms), the field scalars, the PSNR of the pictures and the time per frame, and `--max-luma-rms`, `--max-luma-p999`, `--max-cunder-rms` and `--min-psnr` make it fail beyond a bound.
+
 Real time at 60 fps on an 8-core desktop needs about 1.6x to 2x more; on a 4-core machine it needs a GPU backend.
