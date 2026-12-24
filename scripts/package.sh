@@ -20,7 +20,9 @@ if [[ -z "$binary" ]]; then
     binary="${VHSPHYS_BIN:-}"
 fi
 if [[ -z "$binary" ]]; then
-    cargo build --release -p vhsphys-cli
+    # VHSPHYS_FEATURES (for example "gpu") must match the build that ran before, or cargo rebuilds
+    # the binary without them.
+    cargo build --release -p vhsphys-cli ${VHSPHYS_FEATURES:+--features "$VHSPHYS_FEATURES"}
     binary="$ROOT/target/release/vhsphys"
     [[ "$(uname -s)" == MINGW* || "$(uname -s)" == MSYS* || "$(uname -s)" == CYGWIN* ]] && binary+=".exe"
 fi

@@ -8,6 +8,9 @@ on:
 jobs:
   build:
     runs-on: ${{ matrix.os }}
+    env:
+      # Built into every binary, packaging included; the CPU backend stays the default.
+      VHSPHYS_FEATURES: gpu
     strategy:
       fail-fast: false
       matrix:
@@ -42,6 +45,13 @@ jobs:
       - name: Package application
         shell: bash
         run: PYTHON=python scripts/package.sh
+      - name: Check the GPU backend is built in
+        shell: bash
+        run: |
+          bin=target/release/vhsphys
+          [[ -f "$bin.exe" ]] && bin="$bin.exe"
+          "$bin" backend | tee backend.txt
+          grep -q "gpu_compiled: yes" backend.txt
       - name: Smoke test bundle
         shell: bash
         run: |
