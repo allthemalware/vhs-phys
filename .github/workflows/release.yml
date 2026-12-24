@@ -37,7 +37,8 @@ jobs:
       - name: Install packaging dependencies
         run: python -m pip install -r packaging/requirements.txt
       - name: Build command line tool
-        run: cargo build --release -p vhsphys-cli
+        # The GPU backend is built in but stays opt-in: the CPU backend is the default.
+        run: cargo build --release -p vhsphys-cli --features gpu
       - name: Package application
         shell: bash
         run: PYTHON=python scripts/package.sh
