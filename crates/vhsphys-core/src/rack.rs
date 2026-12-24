@@ -440,8 +440,8 @@ impl Deck {
         on_deck!(self, s => s.ready())
     }
 
-    fn process(&mut self, max: usize) -> Vec<Frame> {
-        on_deck!(self, s => s.process(max))
+    fn try_process(&mut self, max: usize) -> Result<Vec<Frame>, String> {
+        on_deck!(self, s => s.try_process(max))
     }
 
     fn set_automation(&mut self, schedule: Option<Arc<AutomationSchedule>>) {
@@ -449,17 +449,17 @@ impl Deck {
     }
 
     /// Play back up to `max` frames as tagged chunks of the deck's own raster.
-    fn pull(&mut self, max: usize) -> Vec<SignalChunk> {
+    fn try_pull(&mut self, max: usize) -> Result<Vec<SignalChunk>, String> {
         let raster = self.raster();
         let tag = |k0: i64, planes: Vec<Planes>| planes.into_iter().enumerate().map(|(i, p)| SignalChunk::new(raster, k0 + i as i64, p)).collect();
         match self {
             Deck::L525(s) => {
-                let (k0, bbs) = s.process_baseband(max);
-                tag(k0, bbs.into_iter().map(|b| Planes { y: b.y, cu: b.cu, cv: b.cv }).collect())
+                let (k0, bbs) = s.try_process_baseband(max)?;
+                Ok(tag(k0, bbs.into_iter().map(|b| Planes { y: b.y, cu: b.cu, cv: b.cv }).collect()))
             }
             Deck::L625(s) => {
-                let (k0, bbs) = s.process_baseband(max);
-                tag(k0, bbs.into_iter().map(|b| Planes { y: b.y, cu: b.cu, cv: b.cv }).collect())
+                let (k0, bbs) = s.try_process_baseband(max)?;
+                Ok(tag(k0, bbs.into_iter().map(|b| Planes { y: b.y, cu: b.cu, cv: b.cv }).collect()))
             }
         }
     }
@@ -739,15 +739,55 @@ impl Rack {
         self
     }
 
+    /// Set the compute backend preference across every generation in the rack.
+    pub fn set_backend(&mut self, backend: ntsc::pipeline::ComputeBackend) {
+        let pal_backend = match backend {
+            ntsc::pipeline::ComputeBackend::Auto => pal::pipeline::ComputeBackend::Auto,
+            ntsc::pipeline::ComputeBackend::Cpu => pal::pipeline::ComputeBackend::Cpu,
+            ntsc::pipeline::ComputeBackend::Gpu => pal::pipeline::ComputeBackend::Gpu,
+        };
+        for stage in &mut self.stages {
+            match &mut stage.deck {
+                Deck::L525(s) => s.set_backend(backend),
+                Deck::L625(s) => s.set_backend(pal_backend),
+            }
+        }
+    }
+
+    /// Attach a dedicated hardware playback accelerator to each generation in the rack.
+    pub fn set_playback_accel<FN, FP>(
+        &mut self,
+        mut make_ntsc: FN,
+        mut make_pal: FP,
+    ) -> Result<(), String>
+    where
+        FN: FnMut(&ntsc::pipeline::Params) -> Result<Box<dyn ntsc::pipeline::PlaybackAccel>, String>,
+        FP: FnMut(&pal::pipeline::Params) -> Result<Box<dyn pal::pipeline::PlaybackAccel>, String>,
+    {
+        for (idx, stage) in self.stages.iter_mut().enumerate() {
+            let res = match &mut stage.deck {
+                Deck::L525(s) => make_ntsc(&s.params).map(|accel| s.set_playback_accel(Some(accel))),
+                Deck::L625(s) => make_pal(&s.params).map(|accel| s.set_playback_accel(Some(accel))),
+            };
+            if let Err(e) = res {
+                for prev in &mut self.stages[..idx] {
+                    on_deck!(&mut prev.deck, s => s.set_playback_accel(None));
+                }
+                return Err(e);
+            }
+        }
+        Ok(())
+    }
+
     /// Hand what generation `i` can play back to generation `i + 1` through their link:
     /// whole batches, or with `all` everything there is.
-    fn forward(&mut self, i: usize, all: bool) {
+    fn try_forward(&mut self, i: usize, all: bool) -> Result<(), String> {
         loop {
             let ready = self.stages[i].deck.ready();
             if ready == 0 || (!all && ready < FORWARD_BATCH as i64) {
-                return;
+                return Ok(());
             }
-            for chunk in self.stages[i].deck.pull(FORWARD_BATCH) {
+            for chunk in self.stages[i].deck.try_pull(FORWARD_BATCH)? {
                 // the edges were validated when the rack was built
                 let through = self.links[i].transfer(chunk).expect("a validated link refused its signal");
                 for c in through {
@@ -762,24 +802,30 @@ impl Rack {
         self.stages[0].deck.push_frame(f);
         self.stages[0].next += 1;
         for i in 0..self.links.len() {
-            self.forward(i, false);
+            self.try_forward(i, false).unwrap_or_else(|e| panic!("{e}"));
         }
     }
 
-    /// No more source frames: finish each generation in turn, play all of it into its link,
-    /// flush the link once, and go on to the next.
-    pub fn finish(&mut self) {
+    /// Fallible variant of [`Rack::finish`] propagating backend errors across generations.
+    pub fn try_finish(&mut self) -> Result<(), String> {
         // the programme is the source frames that were pushed; no link plays past its end
         let end = self.input_raster().frame_time(self.stages[0].next);
         for i in 0..self.stages.len() {
             self.stages[i].deck.finish();
             if i < self.links.len() {
-                self.forward(i, true);
+                self.try_forward(i, true)?;
                 for c in self.links[i].finish(end) {
                     self.stages[i + 1].push(c).expect("a validated record input refused its signal");
                 }
             }
         }
+        Ok(())
+    }
+
+    /// No more source frames: finish each generation in turn, play all of it into its link,
+    /// flush the link once, and go on to the next.
+    pub fn finish(&mut self) {
+        self.try_finish().unwrap_or_else(|e| panic!("{e}"))
     }
 
     /// Output frames that can be produced right now.
@@ -787,10 +833,15 @@ impl Rack {
         self.stages[self.stages.len() - 1].deck.ready()
     }
 
+    /// Fallible variant of [`Rack::process`] propagating backend errors.
+    pub fn try_process(&mut self, max_frames: usize) -> Result<Vec<Frame>, String> {
+        let last = self.stages.len() - 1;
+        self.stages[last].deck.try_process(max_frames)
+    }
+
     /// Produce up to `max_frames` output frames. Only here does a signal meet the picture tube.
     pub fn process(&mut self, max_frames: usize) -> Vec<Frame> {
-        let last = self.stages.len() - 1;
-        self.stages[last].deck.process(max_frames)
+        self.try_process(max_frames).unwrap_or_else(|e| panic!("{e}"))
     }
 
     /// Convenience: run a whole clip from programme time zero.

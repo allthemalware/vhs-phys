@@ -30,6 +30,7 @@ from vhsgui.model import (
     LOG_CHARS,
     PREVIEW_MAX_SIZE,
     AUDIO_MODES,
+    BACKENDS,
     CAMERA_BEAM_OFF_RANGE,
     CAMERA_BEAM_RATIO_RANGE,
     CAMERA_BLOOMING_RANGE,
@@ -39,6 +40,7 @@ from vhsgui.model import (
     CAMERA_PROCESSING,
     CAMERA_TEMPERATURE_RANGE,
     CAMERA_TUBES,
+    DEFAULT_BACKEND,
     DEFAULT_CAMERA_BEAM_RATIO,
     DEFAULT_CAMERA_BLOOMING,
     DEFAULT_CAMERA_COLD_START_C,
@@ -52,6 +54,7 @@ from vhsgui.model import (
     RF_RATES,
     SIGNALS,
     STANDARDS,
+    BackendInfo,
     GuiError,
     Look,
     MediaInfo,
@@ -75,6 +78,9 @@ ASPECT_TOLERANCE_STEPS = 8  # even widths tried below the largest one while fitt
 DEFAULT_SIGNAL = "svideo"  # the deck's own Y/C: no composite stage is configured
 DEFAULT_AUDIO = "process"  # the core's default, so no flag is needed
 DEFAULT_CAMERA_TUBE = "off"  # no pickup tube is simulated, so no camera flag is needed
+BACKEND_COMMAND = "backend"  # CLI subcommand reporting compute adapter and FP64 support
+_TRUTHY_VALUES = {"yes", "true", "1"}
+_FALSY_VALUES = {"no", "false", "0"}
 EVEN = 2  # video encoders need even frame dimensions
 ASPECT_EPSILON = 1e-9  # guards the floor of sizes that are exact in theory but not in floats
 AUTOMATION_FILE = "automation.json"  # the schedule written beside the look file given to --config
@@ -775,6 +781,8 @@ def _micros(seconds: float) -> str:
 
 def run_args(binary: Path | str, req: RunRequest, config_path: Path | str | None) -> list[str]:
     """Command line of `vhsphys run` for a request."""
+    if req.backend not in BACKENDS:
+        raise GuiError(f"Unknown compute backend '{req.backend}'")
     args = [str(binary), "run", str(req.input), str(req.output), "--preset", req.look.preset, "--seed", str(req.look.seed)]
     if req.look.generations > 1:
         args += ["--generations", str(req.look.generations)]
@@ -820,7 +828,48 @@ def run_args(binary: Path | str, req: RunRequest, config_path: Path | str | None
     args += ["--crf", str(req.crf)]
     if req.threads is not None:
         args += ["--threads", str(req.threads)]
+    if req.backend != DEFAULT_BACKEND:
+        args += ["--backend", req.backend]
     return args
+
+
+def backend_info_args(binary: Path | str) -> list[str]:
+    """Command line asking the CLI for compute backend and precision capabilities."""
+    return [str(binary), BACKEND_COMMAND]
+
+
+def _parse_flag(value: str) -> bool | None:
+    lowered = value.strip().lower()
+    if lowered in _TRUTHY_VALUES:
+        return True
+    if lowered in _FALSY_VALUES:
+        return False
+    return None
+
+
+def parse_backend_info(text: str) -> BackendInfo | None:
+    """Parse stdout of `vhsphys backend` into a `BackendInfo`, or None if unrecognised."""
+    fields: dict[str, str] = {}
+    for raw in text.splitlines():
+        key, sep, value = raw.partition(":")
+        if sep:
+            fields[key.strip().lower()] = value.strip()
+    if "gpu_compiled" not in fields and "gpu_available" not in fields:
+        return None
+    gpu_compiled = bool(_parse_flag(fields.get("gpu_compiled", "")))
+    gpu_available = bool(_parse_flag(fields.get("gpu_available", "")))
+    shader_f64 = _parse_flag(fields["shader_f64"]) if "shader_f64" in fields else None
+    default_precision = "SHADER_F64 (f64)" if shader_f64 else ("portable (f32/df32)" if gpu_available else "CPU only")
+    return BackendInfo(
+        gpu_compiled=gpu_compiled,
+        gpu_available=gpu_available,
+        adapter=fields.get("adapter", ""),
+        driver_backend=fields.get("driver_backend", ""),
+        device_type=fields.get("device_type", ""),
+        shader_f64=shader_f64,
+        precision=fields.get("precision", default_precision),
+        detail=fields.get("detail", ""),
+    )
 
 
 def parse_progress(text: str) -> Progress | None:

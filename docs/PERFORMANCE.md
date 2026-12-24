@@ -118,4 +118,82 @@ Each candidate below would change the output and needs a check that the result s
 
 A candidate is checked with `crates/vhsphys-core/examples/speed_reference.rs`: run `cargo run --release -p vhsphys-core --example speed_reference -- save DIR` on main, then `... -- compare DIR` on the candidate's build, with `DIR` outside the repository. For each of its ten decks the comparison gives the differences in the deck's luma (rms, 99.9th percentile and maximum in IRE, lines changed by more than 0.5 IRE), colour-under and head RF (relative to the reference's rms), the field scalars, the PSNR of the pictures and the time per frame, and `--max-luma-rms`, `--max-luma-p999`, `--max-cunder-rms` and `--min-psnr` make it fail beyond a bound.
 
-Real time at 60 fps on an 8-core desktop needs about 1.6x to 2x more; on a 4-core machine it needs a GPU backend.
+Real time at 60 fps on an 8-core desktop needs about 1.6x to 2x more; on a 4-core machine it needs the GPU backend.
+
+## Hybrid GPU playback backend (`--features gpu`)
+
+Measured on an Intel Core i3-14100F (4 cores / 8 threads) with an AMD Radeon HD 7800 Series
+(`RADV PITCAIRN`) Vulkan adapter on 120 frames of 754x480 NTSC input generated with `ffmpeg`
+(`testsrc2`, `worn` preset, seed 1, `--audio none`), running the release CLI built with
+`--features gpu`:
+
+```sh
+vhsphys run input.mp4 output.mp4 --preset worn --audio none --frames 120 --backend <cpu|gpu>
+```
+
+| backend | rate | process wall | user CPU |
+|---|---|---|---|
+| `--backend cpu` | 17 fps | 14.1 s | 88 s |
+| `--backend gpu` | 24.0 fps | 10.0 s | 20.5 s |
+
+(240 frames, measured 2026-12-10 with the `SHADER_F64` kernels; on 2026-11-15 the card ran at
+19.9 fps.) The whole chain from frame encode to the picture tube runs on the card; the line lock
+of the decoder runs on the host. The head's noise is drawn on the host by the same generator the
+CPU path uses and mixed on the card, so the two backends agree with noise on: on 60 frames, CPU
+against GPU is 87.1 dB PSNR on `worn` (worst frame 67.7 dB) and 87.8 dB on `pristine`. A camera
+tube runs on the host unless `VHSPHYS_GPU_CAMERA=1` (see the GPU crate's README).
+
+### Where the card's time goes
+
+`VHSPHYS_GPU_PROFILE=1` prints the device time of each stage at the end of a run (`=2` also
+splits the stages into their passes). The run is serialised for this, so read the stage
+shares from it and the frame rate from a run without it. `worn`, per frame, on the card above:
+
+| stage | time |
+|---|---|
+| source frame and record (two tracks) | 8 ms |
+| head: pulses, azimuth, noise, resonance (two tracks) | 13 ms |
+| deck electronics (two fields) | 15 ms |
+| decode, with the line lock on the host | 5 ms |
+| picture tube and frame read-back | 1.3 ms |
+
+What set the rate before, and what was changed:
+
+- The line lock (sync separator, AFC, clamp, burst lock, ACC) walks the lines one after the
+  other, each depending on the last. On the card that is one lane doing serial work: 32 ms a
+  frame, 41 % of all device time. It now runs on the host between two submissions (about
+  3 ms with the read-back), in IEEE double. The output is identical. `VHSPHYS_GPU_LINE_LOCK=device`
+  selects the old path.
+- The carrier-level sum ran in a single workgroup (one of the card's twenty compute units):
+  2.3 ms a field. It is now summed chunk by chunk across the card, then the chunk sums are
+  added: 0.3 ms. The output is identical.
+- The pulse gather ran in `f64` where the device has it. The pulse position is carried as a
+  whole sample and a fraction, so `f32` is exact in the distance and the sum lands in an
+  `f32` buffer either way; the `f64` kernel cost four times as much (4.0 against 1.0 ms a
+  pass). The engine uses the `f32` gather. Against the `f64` gather the finished frames differ
+  by 90 dB PSNR (a few tens of stored values per frame, by one level).
+- The gather searched for transitions over plus and minus the largest warp. The warp of a
+  worn tape sits well off zero (64 to 101 samples on one track), so the search now covers
+  the real range. Neighbour tracks the head never overlaps are skipped. Both leave the sums
+  unchanged.
+
+`VHSPHYS_GPU_F64=0` selects the portable f32/df32 kernels on a card that has doubles. On
+this card they are slower in the filters (emulated double-float) and their output differs
+from the `f64` kernels by more than rounding on some frames (55 dB PSNR mean, 38 dB worst,
+`worn`); that difference is not yet explained.
+
+### VRAM frame-to-frame pipeline (`VramPlaybackEngine` / `GpuPlaybackAccel`)
+
+When running `Session` or `Chain` with `GpuPlaybackAccel` attached and `camera` disabled:
+
+- `Session::push` defers RGB8 `Frame` inputs as `raw_frames` so `VramPlaybackEngine` encodes them
+  directly into VRAM `(y, cu, cv)` planes from a pre-uploaded blank-with-burst template instead of
+  running CPU `encode_frame`.
+- `RecordKernel` records track transitions into the 5-slot `tr_ring`, `PulseRenderer` and deck
+  filters synthesize active field segments into a 4-slot device baseband ring (`field_bb_ring`)
+  while reading back only the 32-byte field telemetry (`stats_buf`) for `doc_fraction` and
+  `carrier_level`.
+- `DecodeKernel` stitches three sequential fields `[2k, 2k+1, 2k+2]` from `field_bb_ring` in VRAM
+  into decoded `(out_y, out_cu, out_cv)` planes; intermediate `Chain` stages (`process_baseband`)
+  download decoded planes while final output (`process`) chains directly into `CrtKernel` and
+  downloads only the packed `u32` RGB frame.

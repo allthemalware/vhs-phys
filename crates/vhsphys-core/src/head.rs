@@ -243,6 +243,36 @@ fn contour_low_band(buf: &[f32]) -> Vec<f32> {
 /// and the media AM noise, an amplitude, scales with `sqrt(58 / width)`. The reference
 /// is the SP track pitch, for which both factors are exactly 1.
 pub fn head_front_end(buf: &mut [f32], hp: &HeadParams, rng: &mut Rng) {
+    // the media AM draw comes first for each sample, then the amplifier's white draw
+    front_end(buf, hp, || (rng.gauss(), rng.gauss()));
+}
+
+/// The noise `head_front_end` draws from `rng` for `len` samples, in the order it draws it: for each
+/// sample the media AM draw, then the amplifier's white draw. A backend that runs the front end
+/// elsewhere takes these, so that its noise is the host's sample for sample.
+pub fn front_end_noise(rng: &mut Rng, len: usize) -> Vec<f32> {
+    let mut noise = Vec::with_capacity(2 * len);
+    for _ in 0..len {
+        noise.push(rng.gauss());
+        noise.push(rng.gauss());
+    }
+    noise
+}
+
+/// `head_front_end` with its noise given as `front_end_noise` draws it: the same result to the bit
+/// as `head_front_end` with the generator the noise was drawn from.
+pub fn head_front_end_with_noise(buf: &mut [f32], hp: &HeadParams, noise: &[f32]) {
+    assert_eq!(noise.len(), 2 * buf.len(), "two noise draws per sample");
+    let mut pairs = noise.chunks_exact(2);
+    front_end(buf, hp, || {
+        let pair = pairs.next().expect("two noise draws per sample");
+        (pair[0], pair[1])
+    });
+}
+
+/// The front end of `head_front_end`, taking each sample's media AM draw and white draw from `draw`.
+#[inline(always)]
+fn front_end(buf: &mut [f32], hp: &HeadParams, mut draw: impl FnMut() -> (f32, f32)) {
     // The edges of the pole face pick up the low band of the tape signal one pole length ahead
     // of the gap and one behind it. That is part of reading the tape, so it comes before the
     // amplifier adds its noise and before the resonance. The low-pass runs forwards and then
@@ -269,8 +299,9 @@ pub fn head_front_end(buf: &mut [f32], hp: &HeadParams, rng: &mut Rng) {
     let mut q = Biquad::peaking(hp.q_freq_hz, hp.q_q, hp.q_gain_db, FS_RF);
     let g = hp.gain as f32;
     for v in buf.iter_mut() {
-        let m = 1.0 + am.tick((rng.gauss() * am_gain) as f64) as f32;
-        let x = *v * m * g + rng.gauss() * sigma;
+        let (am_draw, white_draw) = draw();
+        let m = 1.0 + am.tick((am_draw * am_gain) as f64) as f32;
+        let x = *v * m * g + white_draw * sigma;
         *v = q.tick(x as f64) as f32;
     }
 }
@@ -294,6 +325,18 @@ pub fn azimuth_smooth(buf: &mut [f32], width_um: f64, theta_deg: f64) {
 mod tests {
     use super::*;
     use crate::standard::TvStandard;
+
+    #[test]
+    fn front_end_given_its_drawn_noise_is_the_same_to_the_bit() {
+        let hp = HeadParams { media_am_noise: 0.05, ..HeadParams::default() };
+        let input: Vec<f32> = (0..20_000).map(|i| 0.3 * (i as f32 * 0.21).sin()).collect();
+        let mut drawn = input.clone();
+        head_front_end(&mut drawn, &hp, &mut Rng::new(9, 1, 4));
+        let noise = front_end_noise(&mut Rng::new(9, 1, 4), input.len());
+        let mut given = input;
+        head_front_end_with_noise(&mut given, &hp, &noise);
+        assert!(drawn.iter().zip(&given).all(|(a, b)| a.to_bits() == b.to_bits()));
+    }
 
     /// These tests pin the figures of the 525-line format; the other engine runs the same
     /// file against its own constants, so they return early there.

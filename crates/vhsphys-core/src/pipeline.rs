@@ -33,7 +33,7 @@ use crate::rf_rate::RfRate;
 use crate::standard::TvStandard;
 use rayon::prelude::*;
 use rayon::Scope;
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::{
     atomic::{AtomicUsize, Ordering},
     Arc, OnceLock,
@@ -81,6 +81,9 @@ fn take_value<T>(value: Arc<T>) -> T {
 /// The schedule tracks that belong to the camera that shot the picture. In a dub only the first generation is fed
 /// with camera frames, so it is the only one that takes these from the schedule.
 pub const CAMERA_TRACKS: &[&str] = &["iris_stops", "camera_temperature_c", "camera_beam_ratio", "camera_blooming"];
+
+/// The camera lanes that move the tube's operating point rather than its iris.
+const CAMERA_OPERATING_POINT_TRACKS: &[&str] = &["camera_temperature_c", "camera_beam_ratio", "camera_blooming"];
 
 /// Faceplate temperatures a camera lane may take the tube to, deg C: from absolute zero, below which the dark-current
 /// law has no meaning, to the boiling point of water, past which a sealed tube is no longer the one the law was fitted
@@ -273,6 +276,173 @@ impl VideoSource for WindowSource {
     }
 }
 
+/// Execution backend selection for tape-playback simulation.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ComputeBackend {
+    /// Use an attached hardware accelerator when present, falling back to CPU otherwise.
+    #[default]
+    Auto,
+    /// Always run tape-playback simulation on CPU.
+    Cpu,
+    /// Require an attached hardware accelerator and report an error if unavailable.
+    Gpu,
+}
+
+/// Host-prepared tape transitions, controls, lateral weights, and resolved per-track overrides
+/// for one track window `[g0 .. g0 + len)`.
+#[derive(Clone, Debug)]
+pub struct TrackControlInput {
+    pub track_n: i64,
+    pub transitions: Arc<Vec<Transition>>,
+    pub warp: Vec<f32>,
+    pub dd: Vec<f32>,
+    pub mag: Vec<f32>,
+    pub lateral: [Vec<f32>; NEIGHBOURS.len()],
+    pub head: HeadParams,
+    pub interference: InterferenceParams,
+    /// The head front end's noise for the track, drawn by the host's generator as the host draws it
+    /// (`head::front_end_noise`), so that a backend's noise is the host's sample for sample. `None`
+    /// leaves the backend to draw its own.
+    pub head_noise: Option<Arc<Vec<f32>>>,
+}
+
+/// One active continuous baseband segment returned by a `PlaybackAccel` backend.
+#[derive(Clone, Debug)]
+pub struct AccelFieldOutput {
+    pub bb_start: i64,
+    pub luma: Vec<f32>,
+    pub cunder: Vec<f32>,
+    pub doc_fraction: f32,
+    pub carrier_level: f32,
+}
+
+/// Summary telemetry for one synthesized active field segment.
+#[derive(Clone, Copy, Debug)]
+pub struct AccelFieldStats {
+    pub bb_start: i64,
+    pub doc_fraction: f32,
+    pub carrier_level: f32,
+}
+
+/// Deferred camera exposure input kept until encoded to `Baseband` on CPU or GPU.
+#[derive(Clone)]
+pub struct CameraFrameInput {
+    pub f0: Arc<Frame>,
+    /// `Some(f1)` when queued via `push_fields`; `None` when both fields saw `f0`.
+    pub f1: Option<Arc<Frame>>,
+    /// Effective lens iris exposure in stops for this frame.
+    pub iris_stops: f64,
+}
+
+/// Borrowed window of continuous source `Baseband` frames `[first_frame .. first_frame + frames.len())`
+/// and optional raw RGB `Frame` / camera inputs supplied to [`PlaybackAccel`].
+pub struct BasebandWindow<'a> {
+    pub first_frame: i64,
+    pub frames: &'a [Arc<Baseband>],
+    pub raw_frames: Option<&'a HashMap<i64, Arc<Frame>>>,
+    pub camera_frames: Option<&'a HashMap<i64, Arc<CameraFrameInput>>>,
+}
+
+/// Acyclic acceleration hook injected into `Session` / `Chain`.
+///
+/// Implementations live outside `vhsphys-core` (for example in `vhsphys-gpu`) so the core crate
+/// stays free of GPU dependencies.
+pub trait PlaybackAccel: Send {
+    /// Synthesizes active deck segments `fields`, calling `prepare_track` only for tracks missing
+    /// from the accelerator's ring cache and `neighbor_transitions` when crosstalk rendering needs
+    /// adjacent tracks.
+    fn process_segments(
+        &mut self,
+        fields: &[i64],
+        prepare_track: &mut dyn FnMut(i64) -> TrackControlInput,
+        neighbor_transitions: &mut dyn FnMut(i64) -> Option<Arc<Vec<Transition>>>,
+    ) -> Result<Vec<(i64, AccelFieldOutput)>, String>;
+
+    /// Gives the accelerator the deck supply the session plays with, the lanes on its mains sag and frequency included
+    /// (`self.params.deck.supply`; a session hands it over whenever the schedule or the accelerator changes). Returns
+    /// `true` when the accelerator follows it. An accelerator that cannot follow supply lanes keeps this default, and
+    /// the session then plays on the host whenever the supply has lanes.
+    fn set_deck_supply(&mut self, _supply: &super::electronics::SupplyParams) -> bool {
+        false
+    }
+
+    /// Gives the accelerator the outside world the session plays with, the lanes on it included
+    /// (`self.params.interference`; a session hands it over whenever the schedule or the accelerator changes). Returns
+    /// `true` when the accelerator follows those lanes in the head's pickup, the video stages and the picture tube. An
+    /// accelerator that cannot keeps this default, and the session then plays on the host whenever the schedule has a
+    /// lane on the outside world.
+    fn set_interference_lanes(&mut self, _itf: &crate::interference_params::InterferenceParams) -> bool {
+        false
+    }
+
+    /// Returns `true` if the accelerator can record tracks from source `Baseband` frames on
+    /// device without running CPU `record_track` or transferring `Transition` vectors.
+    fn supports_baseband_record(&self) -> bool {
+        false
+    }
+
+    /// Returns `true` if the accelerator can encode raw RGB `Frame` inputs into `Baseband` on
+    /// device when passed via `BasebandWindow::raw_frames`.
+    fn supports_gpu_frame_encode(&self) -> bool {
+        false
+    }
+
+    /// Returns `true` if the accelerator can run the pickup-tube camera simulation and encode
+    /// continuous `Baseband` outputs on device when passed via `BasebandWindow::camera_frames`.
+    fn supports_gpu_camera(&self) -> bool {
+        false
+    }
+
+    /// Returns `true` if the accelerator can decode continuous `Baseband` frames `[k0..k1)` on
+    /// device directly from synthesized VRAM field segments.
+    fn supports_gpu_decode(&self) -> bool {
+        false
+    }
+
+    /// Returns `true` if the accelerator can run both baseband decode and CRT beam scan on
+    /// device for `[k0..k1)`, returning packed RGB `Frame`s directly.
+    fn supports_gpu_crt(&self) -> bool {
+        false
+    }
+
+    /// Synthesizes active deck segments `fields` directly from continuous source `Baseband`
+    /// frames, keeping recorded track transitions resident in device memory across fields.
+    fn process_segments_from_baseband(
+        &mut self,
+        _fields: &[i64],
+        _baseband: BasebandWindow<'_>,
+        _prepare_controls: &mut dyn FnMut(i64) -> TrackControlInput,
+    ) -> Result<Vec<(i64, AccelFieldOutput)>, String> {
+        Err("PlaybackAccel does not support on-device baseband recording".to_string())
+    }
+
+    /// Synthesizes, stitches, and decodes continuous `Baseband` frames `[k0..k1)` on device
+    /// from source `Baseband` or raw `Frame` inputs.
+    fn decode_frames_from_baseband(
+        &mut self,
+        _k0: i64,
+        _k1: i64,
+        _baseband: BasebandWindow<'_>,
+        _prepare_controls: &mut dyn FnMut(i64) -> TrackControlInput,
+    ) -> Result<(Vec<Baseband>, Vec<(i64, AccelFieldStats)>), String> {
+        Err("PlaybackAccel does not support on-device baseband decoding".to_string())
+    }
+
+    /// Runs full on-device playback (`Frame`/`Baseband` -> Record -> Playback -> Decode -> CRT)
+    /// for frames `[k0..k1)`, supporting per-frame `InterferenceParams` overrides for CRT magnet automation.
+    fn render_frames_from_baseband(
+        &mut self,
+        _k0: i64,
+        _k1: i64,
+        _baseband: BasebandWindow<'_>,
+        _prepare_controls: &mut dyn FnMut(i64) -> TrackControlInput,
+        _crt_interference: &mut dyn FnMut(i64) -> Option<InterferenceParams>,
+    ) -> Result<(Vec<Frame>, Vec<(i64, AccelFieldStats)>), String> {
+        Err("PlaybackAccel does not support on-device CRT scanning".to_string())
+    }
+}
+
 /// Window (global RF start, length) of the track recorded/played by head `n`.
 fn track_window(n: i64) -> (i64, usize) {
     (switch_time(n) - TRACK_MARGIN_RF as i64, FIELD_RF + 2 * TRACK_MARGIN_RF)
@@ -288,6 +458,74 @@ where
 {
     let p = &cx.p;
     let (g0, len) = track_window(n);
+    let (hp, tracking, itf, tension_terms) = resolve_track_state(p, n, auto);
+    let (ctl, w) = sample_track_controls(cx, n, &hp, &tracking, tension_terms.as_ref(), auto, g0, len);
+    let h0 = hp.h0_samples();
+    let mut buf = vec![0.0f32; len];
+    render_pulses(
+        &trans(n).expect("record task dependency"),
+        0.0,
+        &ctl,
+        Some(&w[2]),
+        h0,
+        &mut buf,
+    );
+    if hp.azimuth_error_deg > 0.0 {
+        let mean_w = w[2].iter().sum::<f32>() as f64 / w[2].len() as f64;
+        azimuth_smooth(&mut buf, hp.width_um * mean_w, hp.azimuth_error_deg);
+    }
+    // neighbours: opposite azimuth (n +/- 1) is smoothed by the 12 degree sinc
+    // law, same azimuth (n +/- 2) is read at full strength (ghost field)
+    let mut nb_ctl: Option<Controls> = None;
+    for (k, &j) in NEIGHBOURS.iter().enumerate() {
+        if j == 0 {
+            continue;
+        }
+        let wmax = w[k].iter().cloned().fold(0.0f32, f32::max);
+        let Some(tr) = trans(n + j) else { continue };
+        if wmax < 0.003 {
+            continue;
+        }
+        let nctl = nb_ctl.get_or_insert_with(|| {
+            let mut c = ctl.clone();
+            c.mag.iter_mut().for_each(|v| *v = 1.0);
+            c
+        });
+        let mut nb = vec![0.0f32; len];
+        render_pulses(&tr, -(j as f64) * p.speed.adjacent_track_offset_rf(), nctl, Some(&w[k]), h0, &mut nb);
+        if j.abs() % 2 == 1 {
+            azimuth_smooth(&mut nb, hp.width_um * wmax as f64, 2.0 * AZIMUTH_DEG);
+        }
+        for (a, b) in buf.iter_mut().zip(nb.iter()) {
+            *a += *b;
+        }
+    }
+    if itf.head_magnet_on() {
+        // A magnet at the drum saturates the head core and erases part of the track: the tape
+        // signal falls, the amplifier noise does not, so this goes in before the front end. The
+        // gain changes on the time scale of the approach (seconds): one value per track.
+        let t_mid = (g0 + (len / 2) as i64) as f64 / FS_RF;
+        let gain = head_signal_gain(&itf, t_mid) as f32;
+        for v in buf.iter_mut() {
+            *v *= gain;
+        }
+    }
+    let mut rng = Rng::new(p.seed, STREAM_HEAD, n);
+    head_front_end(&mut buf, &hp, &mut rng);
+    if itf.rf_on() {
+        // What the head leads pick up is compared with the nominal, unworn head signal: a worn
+        // head sees relatively more of it.
+        rf_pickup_add(&itf, g0, &mut buf, nominal_fm_amplitude(NOMINAL_CARRIER_HZ, hp.h0_samples()));
+    }
+    buf
+}
+
+/// Head, tracking and interference parameters of track `n`, with the automation applied.
+fn resolve_track_state(
+    p: &Params,
+    n: i64,
+    auto: Option<&AutomationSchedule>,
+) -> (HeadParams, TrackingParams, InterferenceParams, Option<TensionTerms>) {
     let mut hp = p.heads[n.rem_euclid(2) as usize].clone();
     let mut tracking = p.tracking.clone();
     let mut itf = p.interference.clone();
@@ -358,8 +596,23 @@ where
         tracking.wander_um = tracking.wander_um.max(0.0);
     }
 
+    (hp, tracking, itf, tension_terms)
+}
+
+/// Timebase warp, spacing and magnetisation controls and the lateral weights of track `n`.
+fn sample_track_controls(
+    cx: &Ctx,
+    n: i64,
+    hp: &HeadParams,
+    tracking: &TrackingParams,
+    tension_terms: Option<&TensionTerms>,
+    auto: Option<&AutomationSchedule>,
+    g0: i64,
+    len: usize,
+) -> (Controls, [Vec<f32>; NEIGHBOURS.len()]) {
+    let p = &cx.p;
     let mut ctl = Controls::new(len);
-    match &tension_terms {
+    match tension_terms {
         Some(t) => cx.mech.fill_warp_with(n, g0, MechTerms { tension_ns: t.tension_ns, flag_us: t.flag_us, switch_us: t.switch_us }, &mut ctl),
         None => cx.mech.fill_warp(n, g0, &mut ctl),
     }
@@ -379,7 +632,7 @@ where
             }
         }
     }
-    match &tension_terms {
+    match tension_terms {
         Some(t) => cx.tape.paint_with(n, g0, hp.width_um, t.edge_top_um, t.edge_bottom_um, &mut ctl),
         None => cx.tape.paint(n, g0, hp.width_um, &mut ctl),
     }
@@ -388,65 +641,60 @@ where
             *v += hp.extra_spacing_um as f32;
         }
     }
-    let w = lateral_weights(&tracking, p.speed, hp.width_um, p.seed, n, len, g0);
-    let h0 = hp.h0_samples();
-    let mut buf = vec![0.0f32; len];
-    render_pulses(
-        &trans(n).expect("record task dependency"),
-        0.0,
-        &ctl,
-        Some(&w[2]),
-        h0,
-        &mut buf,
-    );
-    if hp.azimuth_error_deg > 0.0 {
-        let mean_w = w[2].iter().sum::<f32>() as f64 / w[2].len() as f64;
-        azimuth_smooth(&mut buf, hp.width_um * mean_w, hp.azimuth_error_deg);
+    let w = lateral_weights(tracking, p.speed, hp.width_um, p.seed, n, len, g0);
+    (ctl, w)
+
+}
+
+/// Assemble host-prepared track controls, lateral weights, and per-track overrides without transitions.
+fn prepare_track_controls(
+    cx: &Ctx,
+    n: i64,
+    auto: Option<&AutomationSchedule>,
+) -> TrackControlInput {
+    let (g0, len) = track_window(n);
+    let (hp, tracking, itf, tension_terms) = resolve_track_state(&cx.p, n, auto);
+    let (ctl, lateral) = sample_track_controls(cx, n, &hp, &tracking, tension_terms.as_ref(), auto, g0, len);
+    let head_noise = Some(Arc::new(front_end_noise(&mut Rng::new(cx.p.seed, STREAM_HEAD, n), len)));
+    TrackControlInput {
+        track_n: n,
+        transitions: Arc::new(Vec::new()),
+        warp: ctl.warp,
+        dd: ctl.dd,
+        mag: ctl.mag,
+        lateral,
+        head: hp,
+        interference: itf,
+        head_noise,
     }
-    // neighbours: opposite azimuth (n +/- 1) is smoothed by the 12 degree sinc
-    // law, same azimuth (n +/- 2) is read at full strength (ghost field)
-    let mut nb_ctl: Option<Controls> = None;
-    for (k, &j) in NEIGHBOURS.iter().enumerate() {
-        if j == 0 {
-            continue;
-        }
-        let wmax = w[k].iter().cloned().fold(0.0f32, f32::max);
-        let Some(tr) = trans(n + j) else { continue };
-        if wmax < 0.003 {
-            continue;
-        }
-        let nctl = nb_ctl.get_or_insert_with(|| {
-            let mut c = ctl.clone();
-            c.mag.iter_mut().for_each(|v| *v = 1.0);
-            c
-        });
-        let mut nb = vec![0.0f32; len];
-        render_pulses(&tr, -(j as f64) * p.speed.adjacent_track_offset_rf(), nctl, Some(&w[k]), h0, &mut nb);
-        if j.abs() % 2 == 1 {
-            azimuth_smooth(&mut nb, hp.width_um * wmax as f64, 2.0 * AZIMUTH_DEG);
-        }
-        for (a, b) in buf.iter_mut().zip(nb.iter()) {
-            *a += *b;
-        }
-    }
-    if itf.head_magnet_on() {
-        // A magnet at the drum saturates the head core and erases part of the track: the tape
-        // signal falls, the amplifier noise does not, so this goes in before the front end. The
-        // gain changes on the time scale of the approach (seconds): one value per track.
-        let t_mid = (g0 + (len / 2) as i64) as f64 / FS_RF;
-        let gain = head_signal_gain(&itf, t_mid) as f32;
-        for v in buf.iter_mut() {
-            *v *= gain;
-        }
-    }
-    let mut rng = Rng::new(p.seed, STREAM_HEAD, n);
-    head_front_end(&mut buf, &hp, &mut rng);
-    if itf.rf_on() {
-        // What the head leads pick up is compared with the nominal, unworn head signal: a worn
-        // head sees relatively more of it.
-        rf_pickup_add(&itf, g0, &mut buf, nominal_fm_amplitude(NOMINAL_CARRIER_HZ, hp.h0_samples()));
-    }
-    buf
+}
+
+/// Assemble host-prepared track inputs for an external `PlaybackAccel` implementation.
+fn prepare_track_input(
+    cx: &Ctx,
+    trans: &HashMap<i64, Arc<Vec<Transition>>>,
+    n: i64,
+    auto: Option<&AutomationSchedule>,
+) -> TrackControlInput {
+    let mut input = prepare_track_controls(cx, n, auto);
+    input.transitions = Arc::clone(&trans[&n]);
+    input
+}
+
+fn precompute_controls_range(
+    cx: &Ctx,
+    auto: Option<&AutomationSchedule>,
+    prepared: &mut HashSet<i64>,
+    min_trk: i64,
+    max_trk: i64,
+) -> HashMap<i64, TrackControlInput> {
+    let need_trk: Vec<i64> = (min_trk..=max_trk).filter(|n| !prepared.contains(n)).collect();
+    let out: HashMap<i64, TrackControlInput> = need_trk
+        .par_iter()
+        .map(|&n| (n, prepare_track_controls(cx, n, auto)))
+        .collect();
+    prepared.extend(need_trk);
+    out
 }
 
 /// Intermediate signals for analysis.
@@ -471,6 +719,36 @@ struct SegMid {
     carrier_level: f32,
 }
 
+/// The picture tube's interference for frame `k` when the schedule moves the magnet, `None` when it does not.
+fn crt_interference_for_frame(
+    base: &InterferenceParams,
+    auto: Option<&AutomationSchedule>,
+    k: i64,
+) -> Option<InterferenceParams> {
+    let schedule = auto?;
+    let mut itf = base.clone();
+    let mut changed = false;
+    if let Some(angle) = schedule.value_at("crt_magnet_angle_deg", k as f64) {
+        itf.crt.magnet.angle_deg = angle;
+        changed = true;
+    }
+    if let Some(dist_cm) = schedule.value_at("crt_magnet_cm", k as f64) {
+        itf.crt.magnet.rho_m = dist_cm / 100.0;
+        changed = true;
+    }
+    if let Some(z_cm) = schedule.value_at("crt_magnet_z_cm", k as f64) {
+        itf.crt.magnet.z_m = z_cm / 100.0;
+        changed = true;
+    }
+    if !changed {
+        return None;
+    }
+    if itf.crt.magnet.kind == MagnetKind::Absent {
+        itf.crt.magnet.kind = MagnetKind::Neodymium;
+    }
+    Some(itf)
+}
+
 /// Scan decoded continuous video through the picture tube as the final signal step.
 fn scan_frame(
     bb: &Baseband,
@@ -478,27 +756,9 @@ fn scan_frame(
     base: &InterferenceParams,
     auto: Option<&AutomationSchedule>,
 ) -> Frame {
-    if let Some(schedule) = auto {
-        let mut itf = base.clone();
-        let mut changed = false;
-        if let Some(angle) = schedule.value_at("crt_magnet_angle_deg", k as f64) {
-            itf.crt.magnet.angle_deg = angle;
-            changed = true;
-        }
-        if let Some(dist_cm) = schedule.value_at("crt_magnet_cm", k as f64) {
-            itf.crt.magnet.rho_m = dist_cm / 100.0;
-            changed = true;
-        }
-        if let Some(z_cm) = schedule.value_at("crt_magnet_z_cm", k as f64) {
-            itf.crt.magnet.z_m = z_cm / 100.0;
-            changed = true;
-        }
-        if changed && itf.crt.magnet.kind == MagnetKind::Absent {
-            itf.crt.magnet.kind = MagnetKind::Neodymium;
-        }
-        crt::scan_to_frame(bb, k, if changed { &itf } else { base })
-    } else {
-        crt::scan_to_frame(bb, k, base)
+    match crt_interference_for_frame(base, auto, k) {
+        Some(itf) => crt::scan_to_frame(bb, k, &itf),
+        None => crt::scan_to_frame(bb, k, base),
     }
 }
 
@@ -622,8 +882,22 @@ pub struct Session {
     /// reach the head's pickup, the video stages and the tube as the lanes of `params.interference`. A session in a
     /// `Chain` holds only the part of the schedule that belongs to it.
     pub automation: Option<Arc<AutomationSchedule>>,
+    /// Execution backend preference (`Auto`, `Cpu`, or `Gpu`).
+    pub backend: ComputeBackend,
+    accel: Option<Box<dyn PlaybackAccel>>,
+    /// Whether the attached accelerator follows the lanes on the deck's supply (false without an accelerator).
+    accel_follows_supply: bool,
+    /// Whether the attached accelerator follows the lanes on the outside world (false without an accelerator).
+    accel_follows_interference: bool,
     frames: VecDeque<Arc<Baseband>>,
+    /// Inputs queued for the host, all older than any input held for the accelerator below.
     pending_inputs: Vec<PendingInput>,
+    /// Pictures held for an accelerator that encodes them on the device, by frame index.
+    raw_frames: HashMap<i64, Arc<Frame>>,
+    /// Camera exposures held for an accelerator that runs the tube on the device, by frame index.
+    raw_camera_frames: HashMap<i64, Arc<CameraFrameInput>>,
+    /// The iris the camera takes the next frame with.
+    camera_iris_stops: f64,
     first_idx: i64,
     pushed: i64,
     finished: bool,
@@ -631,6 +905,7 @@ pub struct Session {
     trans: HashMap<i64, Arc<Vec<Transition>>>,
     rf: HashMap<i64, Arc<Vec<f32>>>,
     seg: HashMap<i64, Arc<SegMid>>,
+    gpu_tracks_prepared: HashSet<i64>,
 }
 
 impl Session {
@@ -650,6 +925,7 @@ impl Session {
         params.decode.burst_boost = params.record.burst_boost as f64;
         params.decode.chroma_delay = cal.chroma_delay;
         let camera = CameraTube::seeded(&params.camera, params.seed);
+        let camera_iris_stops = params.camera.iris_stops;
         let cx = Ctx::new(params.clone());
         Self {
             params,
@@ -657,8 +933,15 @@ impl Session {
             cal,
             camera,
             automation: None,
+            backend: ComputeBackend::Auto,
+            accel: None,
+            accel_follows_supply: false,
+            accel_follows_interference: false,
             frames: VecDeque::new(),
             pending_inputs: Vec::new(),
+            raw_frames: HashMap::new(),
+            raw_camera_frames: HashMap::new(),
+            camera_iris_stops,
             first_idx: start,
             pushed: start,
             finished: false,
@@ -666,6 +949,7 @@ impl Session {
             trans: HashMap::new(),
             rf: HashMap::new(),
             seg: HashMap::new(),
+            gpu_tracks_prepared: HashSet::new(),
         }
     }
 
@@ -695,6 +979,19 @@ impl Session {
         };
         self.params.deck.supply.lanes = supply.clone();
         self.cx.p.deck.supply.lanes = supply;
+        self.hand_lanes_to_accel();
+    }
+
+    /// Give the attached accelerator the deck's supply and the outside world as they now stand and note whether it
+    /// follows each, whichever of the schedule and the accelerator came first.
+    fn hand_lanes_to_accel(&mut self) {
+        (self.accel_follows_supply, self.accel_follows_interference) = match self.accel.as_mut() {
+            Some(accel) => (
+                accel.set_deck_supply(&self.params.deck.supply),
+                accel.set_interference_lanes(&self.params.interference),
+            ),
+            None => (false, false),
+        };
     }
 
     pub fn with_automation(mut self, schedule: AutomationSchedule) -> Self {
@@ -702,14 +999,159 @@ impl Session {
         self
     }
 
-    fn update_camera_iris(&mut self) {
-        if let Some(auto) = &self.automation {
-            if let Some(d_iris) = auto.iris_stops(self.pushed as f64) {
-                if let Some(cam) = self.camera.as_mut() {
-                    cam.set_iris_stops(self.params.camera.iris_stops + d_iris);
-                }
+    /// Select whether tape playback prefers an attached accelerator, CPU, or requires GPU.
+    pub fn set_backend(&mut self, backend: ComputeBackend) {
+        self.backend = backend;
+    }
+
+    /// Builder variant of [`Session::set_backend`].
+    pub fn with_backend(mut self, backend: ComputeBackend) -> Self {
+        self.set_backend(backend);
+        self
+    }
+
+    /// Attach or detach an external hardware playback accelerator.
+    pub fn set_playback_accel(&mut self, accel: Option<Box<dyn PlaybackAccel>>) {
+        self.accel = accel;
+        self.gpu_tracks_prepared.clear();
+        self.hand_lanes_to_accel();
+    }
+
+    /// Builder variant of [`Session::set_playback_accel`].
+    pub fn with_playback_accel(mut self, accel: Box<dyn PlaybackAccel>) -> Self {
+        self.set_playback_accel(Some(accel));
+        self
+    }
+
+    /// Returns whether a playback accelerator is currently attached to this session.
+    pub fn has_playback_accel(&self) -> bool {
+        self.accel.is_some()
+    }
+
+    /// Returns cached `(carrier_level, doc_fraction)` telemetry for field `field_n`, if still retained.
+    pub fn field_stats(&self, field_n: i64) -> Option<(f32, f32)> {
+        self.seg.get(&field_n).map(|s| (s.carrier_level, s.doc_fraction))
+    }
+
+    /// The attached accelerator, when the backend lets it run and it records from the source signal on the device.
+    fn device_recorder(&self) -> Option<&dyn PlaybackAccel> {
+        if !self.accel_may_run() {
+            return None;
+        }
+        self.accel.as_deref().filter(|a| a.supports_baseband_record())
+    }
+
+    /// Whether an attached accelerator may play the tape: the backend allows it and the device follows every lane of
+    /// the schedule. A device that does not follow the lanes on the outside world, or those on the deck's supply, leaves
+    /// a schedule with such lanes to the host.
+    fn accel_may_run(&self) -> bool {
+        self.backend != ComputeBackend::Cpu && self.accel.is_some() && self.lanes_unsupported_on_device().is_none()
+    }
+
+    /// The first group of lanes in the schedule that the accelerator does not follow, if any.
+    fn lanes_unsupported_on_device(&self) -> Option<&'static str> {
+        if self.outside_world_lanes_need_host() {
+            Some("the outside world")
+        } else if self.params.deck.supply.lanes.is_some() && !self.accel_follows_supply {
+            Some("the deck's power supply")
+        } else {
+            None
+        }
+    }
+
+    /// Whether the schedule holds a lane on the outside world that only the host follows: false once the accelerator
+    /// follows them. The mains frequency lane is the supply's as well (`mains_hz` names both), and it moves nothing
+    /// outside the deck unless a ground loop, a stray field or a dimmer is there to hum at that frequency, so on its own
+    /// over a quiet room it asks nothing of an accelerator that does not follow the outside world's lanes.
+    fn outside_world_lanes_need_host(&self) -> bool {
+        if self.accel_follows_interference {
+            return false;
+        }
+        let itf = &self.params.interference;
+        let Some(lanes) = itf.lanes.as_deref() else {
+            return false;
+        };
+        let mains_is_read = itf.ground_on() || itf.stray_on() || itf.dimmer_on();
+        if lanes.mains_hz.is_some() && !mains_is_read {
+            let mut others = lanes.clone();
+            others.mains_hz = None;
+            !others.is_empty()
+        } else {
+            true
+        }
+    }
+
+    /// Whether the schedule moves the camera tube's operating point, which only the host's tube follows.
+    fn camera_operating_point_automated(&self) -> bool {
+        self.automation.as_deref().is_some_and(|auto| {
+            CAMERA_OPERATING_POINT_TRACKS.iter().any(|name| auto.tracks.contains_key(*name))
+        })
+    }
+
+    /// Pictures go to the device unencoded when the accelerator encodes them there.
+    fn defer_pictures(&self) -> bool {
+        self.device_recorder().is_some_and(|a| a.supports_gpu_frame_encode())
+    }
+
+    /// Camera exposures go to the device when the accelerator runs the tube there.
+    fn defer_camera(&self) -> bool {
+        !self.camera_operating_point_automated() && self.device_recorder().is_some_and(|a| a.supports_gpu_camera())
+    }
+
+    /// Take the iris for the frame about to be pushed from the schedule, and hand it to the host's tube.
+    fn update_camera_iris(&mut self) -> f64 {
+        if let Some(d_iris) = self.automation.as_deref().and_then(|auto| auto.iris_stops(self.pushed as f64)) {
+            self.camera_iris_stops = self.params.camera.iris_stops + d_iris;
+            if let Some(cam) = self.camera.as_mut() {
+                cam.set_iris_stops(self.camera_iris_stops);
             }
         }
+        self.camera_iris_stops
+    }
+
+    /// An input for the host must not overtake inputs held for the device, so those are encoded here first.
+    fn settle_deferred(&mut self) {
+        if !self.raw_frames.is_empty() || !self.raw_camera_frames.is_empty() {
+            self.materialize_cpu_baseband();
+        }
+    }
+
+    fn push_frame_or_fields(&mut self, f0: &Frame, f1: Option<&Frame>) {
+        let iris_stops = self.update_camera_iris();
+        self.update_camera_operating_point();
+        if self.camera.is_some() {
+            if self.defer_camera() {
+                self.raw_camera_frames.insert(
+                    self.pushed,
+                    Arc::new(CameraFrameInput {
+                        f0: Arc::new(f0.clone()),
+                        f1: f1.map(|f| Arc::new(f.clone())),
+                        iris_stops,
+                    }),
+                );
+                self.pushed += 1;
+                return;
+            }
+            self.settle_deferred();
+            let camera = self.camera.as_mut().expect("checked above");
+            let bb = match f1 {
+                Some(f1) => camera.encode_fields(f0, f1),
+                None => camera.encode_baseband(f0),
+            };
+            self.push_baseband(bb);
+            return;
+        }
+        let picture = match f1 {
+            Some(f1) => weave_fields(f0, f1),
+            None => f0.clone(),
+        };
+        if self.defer_pictures() {
+            self.raw_frames.insert(self.pushed, Arc::new(picture));
+        } else {
+            self.settle_deferred();
+            self.pending_inputs.push(PendingInput::Picture(picture));
+        }
+        self.pushed += 1;
     }
 
     /// Move the camera tube's temperature, beam ratio and blooming to the look's values plus the lanes at this frame.
@@ -735,17 +1177,7 @@ impl Session {
 
     /// Queue an input frame (must be ACTIVE_W x ACTIVE_H RGB).
     pub fn push(&mut self, f: &Frame) {
-        self.update_camera_iris();
-        self.update_camera_operating_point();
-        let bb = match self.camera.as_mut() {
-            Some(camera) => camera.encode_baseband(f),
-            None => {
-                self.pending_inputs.push(PendingInput::Picture(f.clone()));
-                self.pushed += 1;
-                return;
-            }
-        };
-        self.push_baseband(bb);
+        self.push_frame_or_fields(f, None);
     }
 
     /// Queue two consecutive fields (sampled at t0 and t1 = t0 + 1/field_rate) as one
@@ -754,23 +1186,13 @@ impl Session {
     /// without weaving. Without a camera tube, the fields are woven first and encoded as a
     /// frame (`encode_frame(&weave_fields(f0, f1))`). Camera automation applies as for `push`.
     pub fn push_fields(&mut self, f0: &Frame, f1: &Frame) {
-        self.update_camera_iris();
-        self.update_camera_operating_point();
-        let bb = match self.camera.as_mut() {
-            Some(camera) => camera.encode_fields(f0, f1),
-            None => {
-                self.pending_inputs
-                    .push(PendingInput::Picture(weave_fields(f0, f1)));
-                self.pushed += 1;
-                return;
-            }
-        };
-        self.push_baseband(bb);
+        self.push_frame_or_fields(f0, Some(f1));
     }
 
     /// Queue a continuous `Baseband` frame directly (used when dubbing from an upstream VCR deck
     /// in `Chain` without converting to an intermediate `u8` RGB `Frame` or running through a camera).
     pub fn push_baseband(&mut self, bb: Baseband) {
+        self.settle_deferred();
         self.pending_inputs.push(PendingInput::Signal(bb));
         self.pushed += 1;
     }
@@ -801,8 +1223,7 @@ impl Session {
         (self.next_out + out + LOOKAHEAD - 1 - self.pushed).max(0)
     }
 
-    /// Produce up to `max_frames` continuous `Baseband` outputs ahead of the CRT picture tube.
-    /// Used by intermediate stages in `Chain` (multi-generation dubbing) and by `process`.
+    /// Encode the inputs queued for the host, in parallel, onto the end of the source window.
     fn encode_pending(&mut self) {
         let pending = std::mem::take(&mut self.pending_inputs);
         self.frames.extend(
@@ -817,14 +1238,208 @@ impl Session {
         );
     }
 
-    /// Run every needed stage in one graph so a worker can move directly to the next ready stage.
-    fn process_inner(&mut self, max_frames: usize, scan: bool) -> (i64, Vec<Baseband>, Vec<Frame>) {
+    /// Encode every queued input on the host, including those held for the device, so the source
+    /// window covers every pushed frame.
+    pub fn materialize_cpu_baseband(&mut self) {
         self.encode_pending();
+        if !self.raw_frames.is_empty() {
+            let mut held: Vec<(i64, Arc<Frame>)> = self.raw_frames.drain().collect();
+            held.sort_unstable_by_key(|(idx, _)| *idx);
+            let end = self.first_idx + self.frames.len() as i64;
+            let encoded: Vec<Arc<Baseband>> = held
+                .into_par_iter()
+                .filter(|(idx, _)| *idx >= end)
+                .map(|(_, f)| Arc::new(encode_frame(&f)))
+                .collect();
+            self.frames.extend(encoded);
+        }
+        if !self.raw_camera_frames.is_empty() {
+            let mut held: Vec<(i64, Arc<CameraFrameInput>)> = self.raw_camera_frames.drain().collect();
+            held.sort_unstable_by_key(|(idx, _)| *idx);
+            let end = self.first_idx + self.frames.len() as i64;
+            // the tube carries charge from one exposure to the next, so it takes them in order
+            if let Some(camera) = self.camera.as_mut() {
+                for (idx, inp) in held {
+                    if idx < end {
+                        continue;
+                    }
+                    camera.set_iris_stops(inp.iris_stops);
+                    let bb = match inp.f1 {
+                        Some(ref f1) => camera.encode_fields(&inp.f0, f1),
+                        None => camera.encode_baseband(&inp.f0),
+                    };
+                    self.frames.push_back(Arc::new(bb));
+                }
+            }
+        }
+    }
+
+    /// Run every needed stage in one graph so a worker can move directly to the next ready stage.
+    fn process_inner(&mut self, max_frames: usize, scan: bool) -> Result<(i64, Vec<Baseband>, Vec<Frame>), String> {
+        if self.backend == ComputeBackend::Gpu && self.accel.is_none() {
+            return Err("ComputeBackend::Gpu requested, but no PlaybackAccel is attached".to_string());
+        }
+        if self.backend == ComputeBackend::Gpu {
+            if let Some(group) = self.lanes_unsupported_on_device() {
+                return Err(format!("ComputeBackend::Gpu requested, but the device does not follow lanes on {group}"));
+            }
+        }
         let count = (self.ready() as usize).min(max_frames) as i64;
         if count == 0 {
-            return (self.next_out, vec![], vec![]);
+            self.encode_pending();
+            return Ok((self.next_out, vec![], vec![]));
         }
         let (k0, k1) = (self.next_out, self.next_out + count);
+        let use_gpu = self.accel_may_run();
+        let recorder = self.device_recorder();
+        let use_gpu_vram_record = recorder.is_some();
+        let use_gpu_decode = recorder.is_some_and(|a| a.supports_gpu_decode());
+        let use_gpu_crt = scan && recorder.is_some_and(|a| a.supports_gpu_crt());
+        let use_gpu_frame_encode = recorder.is_some_and(|a| a.supports_gpu_frame_encode());
+        let use_gpu_camera = recorder.is_some_and(|a| a.supports_gpu_camera());
+        if (!use_gpu_frame_encode && !self.raw_frames.is_empty())
+            || (!use_gpu_camera && !self.raw_camera_frames.is_empty())
+        {
+            self.materialize_cpu_baseband();
+        } else {
+            self.encode_pending();
+        }
+
+        if use_gpu_crt || use_gpu_decode {
+            let mut precomputed = precompute_controls_range(
+                &self.cx,
+                self.automation.as_deref(),
+                &mut self.gpu_tracks_prepared,
+                2 * k0 - 1,
+                2 * k1 + 1,
+            );
+            let first_frame = self.first_idx;
+            let cx = &self.cx;
+            let auto = self.automation.as_deref();
+            let base_itf = &self.params.interference;
+            let window = BasebandWindow {
+                first_frame,
+                frames: self.frames.make_contiguous(),
+                raw_frames: Some(&self.raw_frames),
+                camera_frames: Some(&self.raw_camera_frames),
+            };
+            let accel = self.accel.as_mut().expect("checked is_some above");
+            let mut prepare = |track_n| {
+                precomputed
+                    .remove(&track_n)
+                    .unwrap_or_else(|| prepare_track_controls(cx, track_n, auto))
+            };
+            let (bbs, frames, field_stats) = if use_gpu_crt {
+                let (frames, stats) = accel.render_frames_from_baseband(
+                    k0,
+                    k1,
+                    window,
+                    &mut prepare,
+                    &mut |k| crt_interference_for_frame(base_itf, auto, k),
+                )?;
+                (Vec::new(), frames, stats)
+            } else {
+                let (bbs, stats) = accel.decode_frames_from_baseband(k0, k1, window, &mut prepare)?;
+                let frames = if scan {
+                    bbs.par_iter()
+                        .enumerate()
+                        .map(|(i, bb)| scan_frame(bb, k0 + i as i64, base_itf, auto))
+                        .collect()
+                } else {
+                    Vec::new()
+                };
+                (bbs, frames, stats)
+            };
+            self.record_accel_field_stats(field_stats);
+            self.next_out = k1;
+            self.evict_consumed();
+            return Ok((k0, bbs, frames));
+        }
+
+        if use_gpu {
+            if !use_gpu_vram_record {
+                // the accelerator plays back transitions recorded on the host
+                let src = WindowSource {
+                    first: self.first_idx,
+                    frames: self.frames.iter().cloned().collect(),
+                    blank: Baseband::blank(),
+                };
+                let rec = &self.params.record;
+                let made: Vec<(i64, Arc<Vec<Transition>>)> = (2 * k0 - 3..=2 * k1 + 3)
+                    .filter(|n| !self.trans.contains_key(n))
+                    .collect::<Vec<_>>()
+                    .into_par_iter()
+                    .map(|n| {
+                        let (g0, len) = track_window(n);
+                        (n, Arc::new(record_track(&src, rec, n.rem_euclid(2) as usize, g0, len)))
+                    })
+                    .collect();
+                self.trans.extend(made);
+            }
+            let need_seg: Vec<i64> = (2 * k0..=2 * k1).filter(|n| !self.seg.contains_key(n)).collect();
+            if !need_seg.is_empty() {
+                let min_trk = need_seg[0] - 1;
+                let max_trk = need_seg[need_seg.len() - 1] + 1;
+                let need_trk: Vec<i64> = (min_trk..=max_trk)
+                    .filter(|n| !self.gpu_tracks_prepared.contains(n))
+                    .collect();
+                let cx = &self.cx;
+                let auto = self.automation.as_deref();
+                let trans = &self.trans;
+                let mut precomputed: HashMap<i64, TrackControlInput> = need_trk
+                    .par_iter()
+                    .map(|&n| {
+                        let input = if use_gpu_vram_record {
+                            prepare_track_controls(cx, n, auto)
+                        } else {
+                            prepare_track_input(cx, trans, n, auto)
+                        };
+                        (n, input)
+                    })
+                    .collect();
+                self.gpu_tracks_prepared.extend(need_trk);
+                let accel = self.accel.as_mut().expect("checked is_some above");
+                let produced = if use_gpu_vram_record {
+                    accel.process_segments_from_baseband(
+                        &need_seg,
+                        BasebandWindow {
+                            first_frame: self.first_idx,
+                            frames: self.frames.make_contiguous(),
+                            raw_frames: Some(&self.raw_frames),
+                            camera_frames: Some(&self.raw_camera_frames),
+                        },
+                        &mut |track_n| {
+                            precomputed
+                                .remove(&track_n)
+                                .unwrap_or_else(|| prepare_track_controls(cx, track_n, auto))
+                        },
+                    )?
+                } else {
+                    accel.process_segments(
+                        &need_seg,
+                        &mut |track_n| {
+                            precomputed
+                                .remove(&track_n)
+                                .unwrap_or_else(|| prepare_track_input(cx, trans, track_n, auto))
+                        },
+                        &mut |nb_n| trans.get(&nb_n).cloned(),
+                    )?
+                };
+                for (n, out) in produced {
+                    self.seg.insert(
+                        n,
+                        Arc::new(SegMid {
+                            bb_start: out.bb_start,
+                            luma: out.luma,
+                            cunder: out.cunder,
+                            doc_fraction: out.doc_fraction,
+                            carrier_level: out.carrier_level,
+                        }),
+                    );
+                }
+            }
+        }
+
         let src = WindowSource {
             first: self.first_idx,
             frames: self.frames.iter().cloned().collect(),
@@ -833,11 +1448,12 @@ impl Session {
         let p = &self.params;
         let cx = &self.cx;
 
+        // With an accelerator the segments are already made: only decode (and scan) run here.
         let t_need: Vec<i64> = (2 * k0 - 3..=2 * k1 + 3)
-            .filter(|n| !self.trans.contains_key(n))
+            .filter(|n| !use_gpu && !self.trans.contains_key(n))
             .collect();
         let r_need: Vec<i64> = (2 * k0 - 1..=2 * k1 + 1)
-            .filter(|n| !self.rf.contains_key(n))
+            .filter(|n| !use_gpu && !self.rf.contains_key(n))
             .collect();
         let s_need: Vec<i64> = (2 * k0..=2 * k1)
             .filter(|n| !self.seg.contains_key(n))
@@ -1034,33 +1650,67 @@ impl Session {
         };
 
         self.next_out = k1;
-        // evict
+        self.evict_consumed();
+        Ok((k0, bbs, frames))
+    }
+
+    fn evict_consumed(&mut self) {
         let keep_from = 2 * self.next_out - 6;
         self.trans.retain(|&n, _| n >= keep_from - 3);
         self.rf.retain(|&n, _| n >= keep_from - 1);
+        self.gpu_tracks_prepared.retain(|&n| n >= keep_from - 1);
         self.seg.retain(|&n, _| n >= keep_from);
-        while self.first_idx < self.next_out - 3 && !self.frames.is_empty() {
-            self.frames.pop_front();
+        while self.first_idx < self.next_out - 3 && self.first_idx < self.pushed {
+            if self.frames.pop_front().is_none() {
+                self.raw_frames.remove(&self.first_idx);
+                self.raw_camera_frames.remove(&self.first_idx);
+            }
             self.first_idx += 1;
         }
-        (k0, bbs, frames)
     }
 
+    fn record_accel_field_stats(&mut self, field_stats: Vec<(i64, AccelFieldStats)>) {
+        for (n, st) in field_stats {
+            self.seg.insert(
+                n,
+                Arc::new(SegMid {
+                    bb_start: st.bb_start,
+                    luma: Vec::new(),
+                    cunder: Vec::new(),
+                    doc_fraction: st.doc_fraction,
+                    carrier_level: st.carrier_level,
+                }),
+            );
+        }
+    }
+
+    /// Fallible variant of [`Session::process_baseband`] that surfaces backend errors instead of panicking.
+    pub fn try_process_baseband(&mut self, max_frames: usize) -> Result<(i64, Vec<Baseband>), String> {
+        let (k0, bbs, _) = self.process_inner(max_frames, false)?;
+        Ok((k0, bbs))
+    }
+
+    /// Produce up to `max_frames` continuous `Baseband` outputs ahead of the CRT picture tube.
+    /// Used by intermediate stages in `Chain` (multi-generation dubbing) and by `process`.
     pub fn process_baseband(&mut self, max_frames: usize) -> (i64, Vec<Baseband>) {
-        let (k0, bbs, _) = self.process_inner(max_frames, false);
-        (k0, bbs)
+        self.try_process_baseband(max_frames).unwrap_or_else(|e| panic!("{e}"))
+    }
+
+    /// Fallible variant of [`Session::process`] that surfaces backend errors instead of panicking.
+    pub fn try_process(&mut self, max_frames: usize) -> Result<Vec<Frame>, String> {
+        Ok(self.process_inner(max_frames, true)?.2)
     }
 
     /// Produce up to `max_frames` output frames. Scanning the continuous baseband through the CRT
     /// beam and writing the `Frame` to video is strictly the final step.
     pub fn process(&mut self, max_frames: usize) -> Vec<Frame> {
-        self.process_inner(max_frames, true).2
+        self.try_process(max_frames).unwrap_or_else(|e| panic!("{e}"))
     }
 
     /// Intermediate signals of one field, for analysis (requires the clip to be
     /// finished or at least 3 frames beyond the field).
     pub fn debug_field(&mut self, n: i64) -> DebugField {
-        self.encode_pending();
+        self.materialize_cpu_baseband();
         let src = WindowSource {
             first: self.first_idx,
             frames: self.frames.iter().cloned().collect(),
@@ -1196,25 +1846,75 @@ impl Chain {
         self
     }
 
+    /// Borrow all per-generation sessions in chain order.
+    pub fn stages(&self) -> &[Session] {
+        &self.stages
+    }
+
+    /// Mutably borrow all per-generation sessions in chain order.
+    pub fn stages_mut(&mut self) -> &mut [Session] {
+        &mut self.stages
+    }
+
+    /// Set the compute backend preference across every generation in the chain.
+    pub fn set_backend(&mut self, backend: ComputeBackend) {
+        for stage in &mut self.stages {
+            stage.set_backend(backend);
+        }
+    }
+
+    /// Builder variant of [`Chain::set_backend`].
+    pub fn with_backend(mut self, backend: ComputeBackend) -> Self {
+        self.set_backend(backend);
+        self
+    }
+
+    /// Attach a dedicated hardware accelerator to each generation in the chain using its calibrated `Params`.
+    pub fn set_playback_accel<E: Into<String>>(
+        &mut self,
+        mut make_accel: impl FnMut(&Params) -> Result<Box<dyn PlaybackAccel>, E>,
+    ) -> Result<(), String> {
+        for stage in &mut self.stages {
+            let accel = make_accel(&stage.params).map_err(Into::into)?;
+            stage.set_playback_accel(Some(accel));
+        }
+        Ok(())
+    }
+
+    /// Builder variant of [`Chain::set_playback_accel`].
+    pub fn with_playback_accel<E: Into<String>>(
+        mut self,
+        make_accel: impl FnMut(&Params) -> Result<Box<dyn PlaybackAccel>, E>,
+    ) -> Result<Self, String> {
+        self.set_playback_accel(make_accel)?;
+        Ok(self)
+    }
+
     pub fn push(&mut self, f: &Frame) {
         self.stages[0].push(f);
     }
 
-    /// No more frames will arrive: finish each generation in turn and hand its continuous
-    /// `Baseband` output directly to the next VCR deck, so only the final generation puts the
-    /// signal through the CRT beam and writes `Frame` to video.
-    pub fn finish(&mut self) {
+    /// Fallible variant of [`Chain::finish`] propagating backend errors across generations.
+    pub fn try_finish(&mut self) -> Result<(), String> {
         for i in 0..self.stages.len() {
             self.stages[i].finish();
             if i + 1 < self.stages.len() {
                 while self.stages[i].ready() > 0 {
-                    let (_, bbs) = self.stages[i].process_baseband(DRAIN_BATCH);
+                    let (_, bbs) = self.stages[i].try_process_baseband(DRAIN_BATCH)?;
                     for bb in bbs {
                         self.stages[i + 1].push_baseband(bb);
                     }
                 }
             }
         }
+        Ok(())
+    }
+
+    /// No more frames will arrive: finish each generation in turn and hand its continuous
+    /// `Baseband` output directly to the next VCR deck, so only the final generation puts the
+    /// signal through the CRT beam and writes `Frame` to video.
+    pub fn finish(&mut self) {
+        self.try_finish().unwrap_or_else(|e| panic!("{e}"))
     }
 
     /// Output frames that can be produced right now, counting the frames each earlier
@@ -1223,10 +1923,8 @@ impl Chain {
         self.stages.iter().fold(0, |handed_on, s| s.ready_with(handed_on))
     }
 
-    /// Produce up to `max_frames` output frames. Each earlier generation plays back continuous
-    /// `Baseband` directly into the next deck's input; only the final stage scans through the
-    /// CRT electron beam and writes the output `Frame` to video.
-    pub fn process(&mut self, max_frames: usize) -> Vec<Frame> {
+    /// Fallible variant of [`Chain::process`] propagating backend errors across generations.
+    pub fn try_process(&mut self, max_frames: usize) -> Result<Vec<Frame>, String> {
         let n = self.stages.len();
         // work backwards: how many frames each generation must hand to the next
         let mut demand = vec![0i64; n];
@@ -1236,13 +1934,20 @@ impl Chain {
         }
         for i in 0..n - 1 {
             if demand[i] > 0 {
-                let (_, bbs) = self.stages[i].process_baseband(demand[i] as usize);
+                let (_, bbs) = self.stages[i].try_process_baseband(demand[i] as usize)?;
                 for bb in bbs {
                     self.stages[i + 1].push_baseband(bb);
                 }
             }
         }
-        self.stages[n - 1].process(max_frames)
+        self.stages[n - 1].try_process(max_frames)
+    }
+
+    /// Produce up to `max_frames` output frames. Each earlier generation plays back continuous
+    /// `Baseband` directly into the next deck's input; only the final stage scans through the
+    /// CRT electron beam and writes the output `Frame` to video.
+    pub fn process(&mut self, max_frames: usize) -> Vec<Frame> {
+        self.try_process(max_frames).unwrap_or_else(|e| panic!("{e}"))
     }
 
     /// Convenience: run a whole clip through every generation.

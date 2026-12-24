@@ -38,6 +38,11 @@ impl Biquad {
         Self { b0: b0 / a0, b1: b1 / a0, b2: b2 / a0, a1: a1 / a0, a2: a2 / a0, z1: 0.0, z2: 0.0 }
     }
 
+    /// Normalised coefficients `(b0, b1, b2, a1, a2)` (with `a0 = 1`).
+    pub fn coeffs(&self) -> (f64, f64, f64, f64, f64) {
+        (self.b0, self.b1, self.b2, self.a1, self.a2)
+    }
+
     pub fn reset(&mut self) {
         self.z1 = 0.0;
         self.z2 = 0.0;
@@ -143,6 +148,11 @@ pub struct Cascade(pub Vec<Biquad>);
 impl Cascade {
     pub fn new(v: Vec<Biquad>) -> Self {
         Self(v)
+    }
+
+    /// Read-only view of the constituent biquad sections in order.
+    pub fn sections(&self) -> &[Biquad] {
+        &self.0
     }
 
     #[inline(always)]
@@ -500,5 +510,25 @@ mod tests {
         assert_eq!(boxcar(&x, 4), vec![1.0f32; 10]);
         let y = boxcar(&[0.0, 4.0, 0.0, 0.0, 0.0], 2);
         assert_eq!(y, vec![0.0, 2.0, 2.0, 0.0, 0.0]);
+    }
+
+    #[test]
+    fn coeffs_and_sections_expose_normalised_biquads() {
+        let b = Biquad::from_coeffs(2.0, 4.0, 2.0, 2.0, -0.5, 0.25);
+        assert_eq!(b.coeffs(), (1.0, 2.0, 1.0, -0.25, 0.125));
+
+        let lp = Biquad::lowpass(1.0e6, 0.707, FS);
+        let (b0, b1, b2, a1, a2) = lp.coeffs();
+        assert!((b1 - 2.0 * b0).abs() < 1e-15);
+        assert!((b2 - b0).abs() < 1e-15);
+        assert!((b0 + b1 + b2 - (1.0 + a1 + a2)).abs() < 1e-15);
+
+        let pz = Biquad::first_order_pz(1.0 / 1.3e-6, 5.0 / 1.3e-6, FS);
+        let (_, _, pb2, _, pa2) = pz.coeffs();
+        assert_eq!(pb2, 0.0);
+        assert_eq!(pa2, 0.0);
+
+        let c = butter_lp(4, 3.0e6, FS);
+        assert_eq!(c.sections().len(), 2);
     }
 }

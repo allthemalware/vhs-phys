@@ -275,6 +275,14 @@ To establish an empirical baseline on older target hardware, consider the machin
 4. **Camera Tube 2D Target Simulation (361k pixels)**:
    * 2D compute dispatch: **~0.15 ms**.
 
+> **Measured, 2026-11-15.** The budget below was an estimate from peak arithmetic rate and
+> memory bandwidth. On this card the playback kernels take about 14 ms per field (head 6 ms,
+> deck 7 ms, record 4 ms per track), and a whole frame about 43 ms, which gives 19 fps
+> (`docs/PERFORMANCE.md`). The estimate left out the pass count (some sixty dispatches per
+> field, each a full sweep of memory), the cost of the scan-based filters (three passes per
+> pair of sections) and the slow double arithmetic of this generation. Serial work must
+> stay off the card: one lane walking the lines of the decoder cost 32 ms a frame.
+
 ### Estimated Total GPU Field Execution Time: ~1.2 to 2.5 ms
 Compared to the 16.6 ms real-time frame budget, the GPU will operate at **~10% to 15% load**, leaving abundant headroom and easily yielding **60 to 120+ fps throughput** on hardware from 2012. On modern GPUs (e.g. Apple Silicon M-series or RTX 40-series), execution time will be well under 0.5 ms per frame (>500 fps).
 

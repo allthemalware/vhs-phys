@@ -116,9 +116,10 @@ def test_lanes_survive_saving_and_loading_the_look():
 
 
 def render_frames(binary: Path, clip: Path, out_dir: Path, look: Look) -> list[bytes]:
-    """Three frames of the clip as PNG bytes."""
+    """Three frames of the clip as PNG bytes, rendered on the host: the card does not follow the outside world's lanes,
+    so a run with one plays on the host, and the run it is compared with must play there too."""
     out_dir.mkdir()
-    req = RunRequest(str(clip), str(out_dir / "f_%03d.png"), look, start=0.0, duration=3 / fps_of())
+    req = RunRequest(str(clip), str(out_dir / "f_%03d.png"), look, start=0.0, duration=3 / fps_of(), backend="cpu")
     config = out_dir / "look.toml"
     config.write_text(backend.merge_config(look), encoding="utf-8")
     subprocess.run(backend.run_args(binary, req, config), check=True, capture_output=True)

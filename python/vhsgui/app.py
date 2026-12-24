@@ -5,6 +5,7 @@ widgets and the glue that polls background jobs from a timer.
 """
 from __future__ import annotations
 
+import html
 import math
 import os
 import random
@@ -65,6 +66,7 @@ from vhsgui.lanes import ROWS_VISIBLE_PANELS, ROWS_VISIBLE_SCHEMATIC, LaneStrip,
 from vhsgui.model import (
     AUDIO_MODES,
     AUTOMATABLE_KEYS,
+    BACKENDS,
     CAMERA_BEAM_OFF_RANGE,
     CAMERA_BEAM_RATIO_RANGE,
     CAMERA_BLOOMING_RANGE,
@@ -75,6 +77,7 @@ from vhsgui.model import (
     CAMERA_TEMPERATURE_RANGE,
     CAMERA_TUBES,
     CONDITION_FIELDS,
+    DEFAULT_BACKEND,
     DEFAULT_CAMERA_BEAM_OFF_S,
     DEFAULT_CAMERA_BEAM_RATIO,
     DEFAULT_CAMERA_BLOOMING,
@@ -92,6 +95,7 @@ from vhsgui.model import (
     RF_RATES,
     SIGNALS,
     STANDARDS,
+    BackendInfo,
     FieldSpec,
     Frames,
     GuiError,
@@ -158,6 +162,13 @@ CONFIG_FILE = "look.toml"
 SIGNAL_LABELS = ("S-Video", "Composite, notch", "Composite, 1-line comb", "Composite, 2-line comb")
 AUDIO_LABELS = ("Simulate", "Keep original", "Remove")
 STANDARD_LABELS = ("NTSC", "PAL", "PAL-60")  # in the order of STANDARDS
+BACKEND_LABELS = ("Auto (experimental GPU if available)", "CPU", "GPU (experimental: fast, f32)")  # in the order of BACKENDS
+BACKEND_HELP = (
+    "Compute backend for playback simulation: CPU, the default, runs on the host; GPU is experimental (fast, f32), "
+    "checked against the CPU within a tolerance, and needs a hardware adapter; Auto uses the GPU when one is "
+    "available and falls back to the CPU."
+)
+BACKEND_LABEL_BY_ID = dict(zip(BACKENDS, BACKEND_LABELS, strict=True))
 RF_RATE_LABELS = ("8x (faster)", "12x (reference)", "16x (finer)")  # in the order of RF_RATES
 CAMERA_TUBE_LABELS = (
     "None",
@@ -1018,7 +1029,12 @@ class PhosphorFlowView(QWidget):
 class AboutDialog(QDialog):
     """Information dialog presenting the physical simulation details, links, and support options."""
 
-    def __init__(self, parent: QWidget | None = None) -> None:
+    def __init__(
+        self,
+        parent: QWidget | None = None,
+        backend_info: BackendInfo | None = None,
+        selected_backend: str = DEFAULT_BACKEND,
+    ) -> None:
         super().__init__(parent)
         self.setObjectName("aboutDialog")
         self.setWindowTitle(ABOUT_TITLE)
@@ -1071,6 +1087,14 @@ class AboutDialog(QDialog):
         body.setWordWrap(True)
         info_layout.addWidget(body)
 
+        backend_box = QLabel(self._format_backend_html(backend_info, selected_backend))
+        backend_box.setObjectName("aboutBackendLabel")
+        backend_box.setWordWrap(True)
+        backend_box.setStyleSheet(
+            "background: #061a0c; border: 1px solid #0e4a22; padding: 8px 10px; color: #c0f4d0;"
+        )
+        info_layout.addWidget(backend_box)
+
         info_layout.addStretch(1)
 
         links_box = QHBoxLayout()
@@ -1098,6 +1122,36 @@ class AboutDialog(QDialog):
         close_btn.clicked.connect(self.accept)
         bottom_bar.addWidget(close_btn)
         layout.addLayout(bottom_bar)
+
+    @staticmethod
+    def _format_backend_html(info: BackendInfo | None, selected_backend: str) -> str:
+        """Render the active compute backend and detected GPU precision as escaped HTML."""
+        mode = html.escape(BACKEND_LABEL_BY_ID.get(selected_backend, selected_backend))
+        if info is None:
+            return (
+                f"<b style='color: #39ff6e;'>Compute backend</b> &mdash; Selected: <b>{mode}</b><br>"
+                "Hardware detection: unavailable or still probing."
+            )
+        if info.gpu_available:
+            precision = (
+                "FP64 (native SHADER_F64 double precision)"
+                if info.shader_f64
+                else "Portable f32/df32 fallback (SHADER_F64 not supported)"
+            )
+            driver = ", ".join(p for p in (info.driver_backend, info.device_type) if p)
+            adapter_line = html.escape(info.adapter) + (f" ({html.escape(driver)})" if driver else "")
+            bypass_note = "<br><i>CPU mode selected &mdash; GPU acceleration bypassed.</i>" if selected_backend == "cpu" else ""
+            return (
+                f"<b style='color: #39ff6e;'>Compute backend</b> &mdash; Selected: <b>{mode}</b><br>"
+                f"Adapter: <b>{adapter_line}</b><br>"
+                f"Precision: <b>{html.escape(precision)}</b>{bypass_note}"
+            )
+        reason = "built without GPU support" if not info.gpu_compiled else "no compatible GPU adapter found"
+        detail = f"<br>Detail: {html.escape(info.detail)}" if info.detail else ""
+        return (
+            f"<b style='color: #39ff6e;'>Compute backend</b> &mdash; Selected: <b>{mode}</b><br>"
+            f"Hardware status: <b>CPU only</b> ({reason}){detail}"
+        )
 
 
 @dataclass
@@ -1145,6 +1199,9 @@ class MainWindow(QMainWindow):
         self._frames_standard = DEFAULT_STANDARD  # the standard the shown frames were rendered at
         self._playing = False
         self._source: _SourceRequest | None = None
+        self._backend_info: BackendInfo | None = None
+        self._backend_job: backend.Job | None = None
+        self._idle_backend_status = False
 
         self._task: str | None = None
         self._cancel_requested = False
@@ -1215,8 +1272,20 @@ class MainWindow(QMainWindow):
         space.activated.connect(self._toggle_play)
         QShortcut(QKeySequence(Qt.Key.Key_O), self).activated.connect(self._toggle_view)
         self._update_controls()
+        self._backend_job = self._start_backend_probe()
+        self._update_backend_ui()
 
     # ------------------------------------------------------------ public surface
+
+    @property
+    def backend_info(self) -> BackendInfo | None:
+        """Detected CPU/GPU compute backend capability, or None until probed."""
+        return self._backend_info
+
+    @property
+    def backend_pending(self) -> bool:
+        """True while the startup compute-backend probe is still running."""
+        return self._backend_job is not None
 
     @property
     def busy(self) -> bool:
@@ -1531,6 +1600,19 @@ class MainWindow(QMainWindow):
         self.about_button.setObjectName("aboutButton")
         self.about_button.clicked.connect(self.show_about_dialog)
         layout.addWidget(self.about_button)
+        backend_label = QLabel("Backend")
+        self.backend_combo = QComboBox()
+        self.backend_combo.setObjectName("backendCombo")
+        for text, value in zip(BACKEND_LABELS, BACKENDS, strict=True):
+            self.backend_combo.addItem(text, value)
+        self.backend_combo.currentIndexChanged.connect(lambda _idx: self._update_backend_ui())
+        self.backend_status_label = QLabel("Probing...")
+        self.backend_status_label.setObjectName("backendStatusLabel")
+        for widget in (backend_label, self.backend_combo, self.backend_status_label):
+            widget.setToolTip(BACKEND_HELP)
+        layout.addWidget(backend_label)
+        layout.addWidget(self.backend_combo)
+        layout.addWidget(self.backend_status_label)
         layout.addStretch(1)
         self.panels_button = QPushButton("Panels")
         self.panels_button.setObjectName("panelsButton")
@@ -2570,8 +2652,77 @@ class MainWindow(QMainWindow):
     # ------------------------------------------------------------ status line
 
     def _set_status(self, text: str, detail: str = "") -> None:
+        self._idle_backend_status = False
         self.status_label.setText(text)
-        self.status_label.setToolTip(detail or text)
+        self.status_label.setToolTip(detail or text or self._backend_detail_text())
+
+    def _selected_backend(self) -> str:
+        return str(self.backend_combo.currentData() or DEFAULT_BACKEND)
+
+    def _start_backend_probe(self) -> backend.Job | None:
+        try:
+            return backend.Job(backend.backend_info_args(self._binary), capture_stdout=True).start()
+        except (GuiError, OSError):
+            return None
+
+    def _backend_badge_text(self) -> str:
+        info = self._backend_info
+        chosen = self._selected_backend()
+        if info is None:
+            return "Probing..." if self._backend_job is not None else BACKEND_LABEL_BY_ID.get(chosen, chosen)
+        if chosen == "cpu":
+            return "CPU"
+        if info.gpu_available:
+            return "GPU · SHADER_F64" if info.shader_f64 else "GPU · portable f32"
+        return "GPU unavailable" if chosen == "gpu" else "CPU fallback"
+
+    def _backend_detail_text(self) -> str:
+        chosen = self._selected_backend()
+        mode_name = BACKEND_LABEL_BY_ID.get(chosen, chosen)
+        info = self._backend_info
+        if info is None:
+            state = "Detecting GPU adapter..." if self._backend_job is not None else "Backend capability unavailable."
+            return f"Selected backend: {mode_name}\n{state}"
+        if info.gpu_available:
+            precision = "SHADER_F64 (f64)" if info.shader_f64 else "portable (f32/df32 fallback)"
+            driver = ", ".join(p for p in (info.driver_backend, info.device_type) if p)
+            adapter_line = f"{info.adapter} ({driver})" if driver else info.adapter
+            if chosen == "cpu":
+                return f"Selected backend: {mode_name} (GPU bypassed)\nDetected adapter: {adapter_line} [{precision}]"
+            return f"Selected backend: {mode_name}\nAdapter: {adapter_line}\nPrecision: {precision}"
+        reason = "built without GPU support" if not info.gpu_compiled else "no compatible GPU adapter found"
+        lines = [f"Selected backend: {mode_name}", f"Hardware status: CPU only ({reason})"]
+        if info.detail:
+            lines.append(f"Detail: {info.detail}")
+        return "\n".join(lines)
+
+    def _update_backend_ui(self) -> None:
+        detail = self._backend_detail_text()
+        self.backend_combo.setToolTip(f"{BACKEND_HELP}\n\n{detail}")
+        self.backend_status_label.setText(self._backend_badge_text())
+        self.backend_status_label.setToolTip(detail)
+        info = self._backend_info
+        if info is not None and (not self.status_label.text() or self._idle_backend_status) and not self.busy and self._info is None:
+            summary = f"{BACKEND_LABEL_BY_ID.get(self._selected_backend(), self._selected_backend())} | {info.summary}"
+            self.status_label.setText(summary)
+            self.status_label.setToolTip(detail)
+            self._idle_backend_status = True
+        elif not self.status_label.text():
+            self.status_label.setToolTip(detail)
+
+    def _poll_backend(self) -> None:
+        job = self._backend_job
+        if job is None:
+            return
+        state = job.poll()
+        if state.running:
+            return
+        self._backend_job = None
+        if state.returncode == 0 and not state.cancelled:
+            info = backend.parse_backend_info(job.stdout.decode("utf-8", errors="replace"))
+            if info is not None:
+                self._backend_info = info
+        self._update_backend_ui()
 
     def _update_controls(self) -> None:
         busy = self.busy
@@ -2589,6 +2740,7 @@ class MainWindow(QMainWindow):
             self.size_combo,
             self.crf_spin,
             self.length_spin,
+            self.backend_combo,
         ):
             widget.setEnabled(not busy)
         self.position_slider.setEnabled(ready and not busy)
@@ -2768,7 +2920,7 @@ class MainWindow(QMainWindow):
         self.popout_button.setText("Pop out")
 
     def show_about_dialog(self) -> None:
-        dialog = AboutDialog(self)
+        dialog = AboutDialog(self, backend_info=self._backend_info, selected_backend=self._selected_backend())
         dialog.exec()
         dialog.deleteLater()  # the main window is its parent, so it would otherwise live until the window closes
 
@@ -2873,6 +3025,7 @@ class MainWindow(QMainWindow):
         self._set_status("Cancelling...")
 
     def _poll(self) -> None:
+        self._poll_backend()
         self._poll_source()
         try:
             if self._task == TASK_PREVIEW:
@@ -2908,6 +3061,7 @@ class MainWindow(QMainWindow):
                 duration=plan.duration,
                 size=plan.size,
                 crf=PREVIEW_CRF,
+                backend=self._selected_backend(),
             )
             self._render_job = backend.Job(backend.run_args(self._binary, request, config)).start()
             self._orig_job = backend.Job(
@@ -3062,6 +3216,7 @@ class MainWindow(QMainWindow):
                 duration=duration,
                 size=size,
                 crf=self.crf_spin.value(),
+                backend=self._selected_backend(),
             )
             self._render_job = backend.Job(backend.run_args(self._binary, request, config)).start()
         except (GuiError, OSError) as err:
@@ -3134,6 +3289,8 @@ class MainWindow(QMainWindow):
             jobs = self._jobs()
             if self._source is not None:
                 jobs.append(self._source.job)
+            if self._backend_job is not None:
+                jobs.append(self._backend_job)
             for job in jobs:
                 job.cancel()
             self._wait_for_exit(jobs)

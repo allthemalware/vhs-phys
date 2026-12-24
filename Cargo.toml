@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/vhsphys-core", "crates/vhsphys-cli"]
+members = ["crates/vhsphys-core", "crates/vhsphys-cli", "crates/vhsphys-gpu", "crates/vhsphys-ffi"]
 
 [workspace.package]
 version = "0.1.0"

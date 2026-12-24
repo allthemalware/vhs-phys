@@ -1,0 +1,17 @@
+[package]
+name = "vhsphys-ffi"
+version.workspace = true
+edition.workspace = true
+license-file.workspace = true
+description = "C-ABI host plugin wrapper for vhsphys-core with optional GPU session acceleration"
+
+[lib]
+crate-type = ["rlib", "cdylib", "staticlib"]
+
+[features]
+default = []
+gpu = ["dep:vhsphys-gpu"]
+
+[dependencies]
+vhsphys-core = { path = "../vhsphys-core" }
+vhsphys-gpu = { path = "../vhsphys-gpu", optional = true }

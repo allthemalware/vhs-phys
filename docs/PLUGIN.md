@@ -56,6 +56,43 @@ often in parallel. Two workable designs:
    request: simple and thread safe, about 6-7x the per-frame cost. With a camera tube on the session also needs
    the pre-roll above for every request.
 
+## C ABI (`vhsphys-ffi`)
+
+`crates/vhsphys-ffi` wraps `Session::with_start`, `Chain::with_start` and
+`audio::AudioProcessor` behind a C ABI (`cdylib`, `staticlib` and `rlib`
+targets) with declarations in `crates/vhsphys-ffi/include/vhsphys.h`.
+
+* **Optional GPU feature.** Build with `--features gpu` to enable
+  `vhsphys-gpu` acceleration (`VHSPHYS_BACKEND_AUTO` attaches the GPU when an
+  adapter is available and falls back to CPU otherwise; `VHSPHYS_BACKEND_GPU`
+  requires a working adapter and fails with `out_err` when unavailable or when
+  built without `gpu`). `VHSPHYS_BACKEND_CPU` always runs on CPU.
+* **Session lifecycle.** Call `vhsphys_session_create(preset, toml_ptr,
+  toml_len, start_frame, backend, out_err)` (default seed `1` unless `seed` is
+  set in TOML; free any non-null `*out_err` with `vhsphys_string_free`), push
+  `ACTIVE_W x ACTIVE_H` RGB8 frames via `vhsphys_session_push_rgb8` (`stride = 0`
+  for tightly packed `width * 3` bytes), drain ready frames with
+  `vhsphys_session_ready` and `vhsphys_session_process_rgb8`, flush the tail
+  with `vhsphys_session_finish`, and release with `vhsphys_session_destroy`.
+  Input frames are converted into continuous baseband/RF signals, passed through
+  the deck model, and scanned through the CRT beam as the final step before
+  `Frame` output.
+* **Chain and audio entry points.** Multi-generation dubbing uses
+  `vhsphys_chain_create` / `vhsphys_chain_push_rgb8` / `vhsphys_chain_ready` /
+  `vhsphys_chain_process_rgb8` / `vhsphys_chain_finish` /
+  `vhsphys_chain_destroy`. Audio uses `vhsphys_audio_create`,
+  `vhsphys_audio_latency`, `vhsphys_audio_process_f32` and
+  `vhsphys_audio_destroy`.
+* **Thread safety.** Individual opaque handles (`VhsphysSession`,
+  `VhsphysChain`, `VhsphysAudio`) are not thread-safe for concurrent access.
+  Sequential-cache hosts must protect each handle with a per-instance mutex
+  (destroying and recreating with `start_frame = k - 3` on seeks); stateless
+  per-frame hosts may run independent handles concurrently on separate threads.
+* **Error handling.** Functions returning `VhsphysStatus` return `VHSPHYS_OK`
+  (`0`) on success or a non-zero error code on null pointers, invalid UTF-8,
+  `ACTIVE_W x ACTIVE_H` dimension mismatches, undersized strides or processing
+  failures, with details available via `vhsphys_*_last_error`.
+
 `ntsc-rs` (https://github.com/valadaptive/ntsc-rs) is a good reference for the
 plugin crates (OpenFX, After Effects, Premiere) built around a Rust effect core.
 

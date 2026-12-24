@@ -131,9 +131,141 @@ fn outside_description(c: &Condition) -> String {
     parts.join(", ")
 }
 
+/// Execution backend for tape-playback simulation.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, clap::ValueEnum)]
+enum BackendArg {
+    /// Use the experimental GPU backend when a card is available, falling back to the CPU otherwise.
+    Auto,
+    /// Run tape playback on the CPU (the default).
+    #[default]
+    Cpu,
+    /// Require the GPU backend, experimental (fast, f32), and fail if no card is available.
+    Gpu,
+}
+
+impl BackendArg {
+    fn as_str(self) -> &'static str {
+        match self {
+            BackendArg::Auto => "auto",
+            BackendArg::Cpu => "cpu",
+            BackendArg::Gpu => "gpu",
+        }
+    }
+}
+
+/// Resolved execution backend and optional shared GPU device handle.
+enum ResolvedBackend {
+    Cpu,
+    #[cfg(feature = "gpu")]
+    Gpu {
+        gpu: std::sync::Arc<vhsphys_gpu::Gpu>,
+        strict: bool,
+    },
+}
+
+impl ResolvedBackend {
+    fn resolve(arg: BackendArg) -> Result<Self> {
+        match arg {
+            BackendArg::Cpu => Ok(Self::Cpu),
+            BackendArg::Auto => {
+                #[cfg(feature = "gpu")]
+                {
+                    match vhsphys_gpu::Gpu::new() {
+                        Ok(gpu) => Ok(Self::Gpu {
+                            gpu: std::sync::Arc::new(gpu),
+                            strict: false,
+                        }),
+                        Err(_) => Ok(Self::Cpu),
+                    }
+                }
+                #[cfg(not(feature = "gpu"))]
+                {
+                    Ok(Self::Cpu)
+                }
+            }
+            BackendArg::Gpu => {
+                #[cfg(feature = "gpu")]
+                {
+                    let gpu = vhsphys_gpu::Gpu::new().map_err(|e| anyhow!("--backend gpu failed: {e}"))?;
+                    Ok(Self::Gpu {
+                        gpu: std::sync::Arc::new(gpu),
+                        strict: true,
+                    })
+                }
+                #[cfg(not(feature = "gpu"))]
+                {
+                    bail!("--backend gpu requires vhsphys built with the `gpu` feature");
+                }
+            }
+        }
+    }
+
+    fn note(&self) -> String {
+        match self {
+            Self::Cpu => String::new(),
+            #[cfg(feature = "gpu")]
+            Self::Gpu { gpu, .. } => {
+                let precision = if gpu.has_shader_f64() {
+                    "SHADER_F64"
+                } else {
+                    "portable f32"
+                };
+                format!(" backend gpu ({}, {precision})", gpu.adapter_info().name)
+            }
+        }
+    }
+}
+
+/// Format compiled GPU support, detected hardware adapter, and active floating-point precision.
+fn backend_info_text() -> String {
+    use std::fmt::Write as _;
+
+    let mut out = String::new();
+    #[cfg(not(feature = "gpu"))]
+    {
+        let _ = writeln!(out, "gpu_compiled: no");
+        let _ = writeln!(out, "gpu_available: no");
+        let _ = writeln!(out, "precision: CPU only");
+        let _ = writeln!(out, "detail: built without the `gpu` feature");
+    }
+    #[cfg(feature = "gpu")]
+    {
+        let _ = writeln!(out, "gpu_compiled: yes");
+        match vhsphys_gpu::Gpu::new() {
+            Ok(gpu) => {
+                let info = gpu.adapter_info();
+                let f64_ok = gpu.has_shader_f64();
+                let _ = writeln!(out, "gpu_available: yes");
+                let _ = writeln!(out, "adapter: {}", info.name);
+                let _ = writeln!(out, "driver_backend: {:?}", info.backend);
+                let _ = writeln!(out, "device_type: {:?}", info.device_type);
+                let _ = writeln!(out, "shader_f64: {}", if f64_ok { "yes" } else { "no" });
+                let _ = writeln!(
+                    out,
+                    "precision: {}",
+                    if f64_ok {
+                        "SHADER_F64 (f64)"
+                    } else {
+                        "portable (f32/df32)"
+                    }
+                );
+            }
+            Err(err) => {
+                let _ = writeln!(out, "gpu_available: no");
+                let _ = writeln!(out, "precision: CPU only");
+                let _ = writeln!(out, "detail: {err}");
+            }
+        }
+    }
+    out
+}
+
 #[derive(Parser)]
 #[command(name = "vhsphys", version, about = "Physical model of VHS record/playback, tape wear and deck faults")]
 struct Cli {
+    /// Execution backend for playback simulation: cpu (default), gpu (experimental: fast, f32) or auto.
+    #[arg(long, value_enum, global = true, default_value_t = BackendArg::Cpu)]
+    backend: BackendArg,
     #[command(subcommand)]
     cmd: Cmd,
 }
@@ -141,7 +273,7 @@ struct Cli {
 #[derive(Subcommand)]
 enum Cmd {
     /// Process a video file.
-    Run(RunArgs),
+    Run(Box<RunArgs>),
     /// Interactive terminal wizard guiding parameter setup.
     Wizard {
         /// Optional input file to pre-populate.
@@ -169,6 +301,8 @@ enum Cmd {
         #[arg(long, value_enum, value_name = "RATE", default_value_t = RfRateArg::X12)]
         rf_rate: RfRateArg,
     },
+    /// Show compute backend capabilities (CPU / GPU adapter and floating-point precision).
+    Backend,
 }
 
 /// The television standard: which raster the deck records and which colour system the set decodes.
@@ -371,6 +505,9 @@ struct RunArgs {
     /// The ffprobe program to run.
     #[arg(long, default_value = "ffprobe")]
     ffprobe: String,
+    /// Compute backend propagated from the top-level `--backend` option.
+    #[arg(skip)]
+    backend: BackendArg,
 }
 
 fn probe_size(ffprobe: &str, input: &Path) -> Result<(usize, usize)> {
@@ -443,6 +580,8 @@ trait Engine {
     /// The parameters of every generation: preset, config text, then the `--set` overrides.
     fn generations(preset: &str, text: &str, seed: u64, count: usize, sets: &str) -> Result<Vec<Self::Params>, String>;
     fn chain(stages: Vec<Self::Params>, start: i64) -> Self::Chain;
+    /// Configure playback backend and optional GPU acceleration on the chain; returns whether GPU is active.
+    fn configure_backend(chain: &mut Self::Chain, backend: &ResolvedBackend) -> Result<bool>;
     /// Give the last generation, the deck that plays to the viewer, the lanes of the schedule that act on its sound (the
     /// outside world's, and those on its supply and transport), at this engine's frame rate, as the picture's chain gives
     /// them. Earlier generations take none.
@@ -460,9 +599,9 @@ trait Engine {
 /// A chain of decks as the render loop drives it.
 trait Playback {
     fn push_frame(&mut self, f: &Frame);
-    fn finish_input(&mut self);
+    fn try_finish_input(&mut self) -> Result<()>;
     fn frames_ready(&self) -> i64;
-    fn play(&mut self, max_frames: usize) -> Vec<Frame>;
+    fn try_play(&mut self, max_frames: usize) -> Result<Vec<Frame>>;
     fn set_automation(&mut self, schedule: Option<vhsphys_core::automation::AutomationSchedule>);
 }
 
@@ -476,9 +615,51 @@ impl SoundFile {
     }
 }
 
-/// Implements `Engine` (and `Playback` for its chain) for the engine module `$core`.
+/// Setting this to `1` runs the camera tubes on the card. By default they run on the host and the
+/// card takes their baseband, as the card's tube scan has been the slower of the two on the cards
+/// measured. The card's tubes read the host's head-amplifier noise, so their frames are the host's
+/// to within the card's arithmetic.
+#[cfg(feature = "gpu")]
+const GPU_CAMERA_ENV: &str = "VHSPHYS_GPU_CAMERA";
+
+#[cfg(feature = "gpu")]
+fn gpu_camera_on_card() -> bool {
+    std::env::var(GPU_CAMERA_ENV).is_ok_and(|v| v == "1")
+}
+
+/// Implements `Engine` (and `Playback` for its chain) for the engine module `$core`. An engine
+/// named with a GPU factory can play back on the card; one without runs on the host only.
 macro_rules! engine {
-    ($name:ident, $core:ident, $num:literal / $den:literal) => {
+    (@gpu $core:ident, $chain:ident, $gpu:ident, $strict:ident, $factory:ident) => {{
+        let accel_res = $chain.set_playback_accel(vhsphys_gpu::playback::GpuPlaybackAccel::$factory(std::sync::Arc::clone($gpu), gpu_camera_on_card()));
+        match accel_res {
+            Ok(()) => {
+                $chain.set_backend(if *$strict {
+                    $core::pipeline::ComputeBackend::Gpu
+                } else {
+                    $core::pipeline::ComputeBackend::Auto
+                });
+                Ok(true)
+            }
+            Err(e) if *$strict => bail!("GPU playback setup failed: {e}"),
+            Err(_) => {
+                for stage in $chain.stages_mut() {
+                    stage.set_playback_accel(None);
+                }
+                $chain.set_backend($core::pipeline::ComputeBackend::Cpu);
+                Ok(false)
+            }
+        }
+    }};
+    (@gpu $core:ident, $chain:ident, $gpu:ident, $strict:ident) => {{
+        let _ = $gpu;
+        if *$strict {
+            bail!("the GPU backend runs at the 12x RF rate only: use --rf-rate 12x, or --backend cpu or auto");
+        }
+        $chain.set_backend($core::pipeline::ComputeBackend::Cpu);
+        Ok(false)
+    }};
+    ($name:ident, $core:ident, $num:literal / $den:literal $(, $factory:ident)?) => {
         struct $name;
 
         impl Engine for $name {
@@ -496,6 +677,17 @@ macro_rules! engine {
 
             fn chain(stages: Vec<Self::Params>, start: i64) -> Self::Chain {
                 $core::pipeline::Chain::with_start(stages, start)
+            }
+
+            fn configure_backend(chain: &mut Self::Chain, backend: &ResolvedBackend) -> Result<bool> {
+                match backend {
+                    ResolvedBackend::Cpu => {
+                        chain.set_backend($core::pipeline::ComputeBackend::Cpu);
+                        Ok(false)
+                    }
+                    #[cfg(feature = "gpu")]
+                    ResolvedBackend::Gpu { gpu, strict } => engine!(@gpu $core, chain, gpu, strict $(, $factory)?),
+                }
             }
 
             fn attach_lanes(stages: &mut [Self::Params], schedule: &AutomationSchedule) {
@@ -528,14 +720,14 @@ macro_rules! engine {
             fn push_frame(&mut self, f: &Frame) {
                 self.push(f)
             }
-            fn finish_input(&mut self) {
-                self.finish()
+            fn try_finish_input(&mut self) -> Result<()> {
+                self.try_finish().map_err(anyhow::Error::msg)
             }
             fn frames_ready(&self) -> i64 {
                 self.ready()
             }
-            fn play(&mut self, max_frames: usize) -> Vec<Frame> {
-                self.process(max_frames)
+            fn try_play(&mut self, max_frames: usize) -> Result<Vec<Frame>> {
+                self.try_process(max_frames).map_err(anyhow::Error::msg)
             }
             fn set_automation(&mut self, schedule: Option<vhsphys_core::automation::AutomationSchedule>) {
                 self.set_automation(schedule);
@@ -544,8 +736,8 @@ macro_rules! engine {
     };
 }
 
-engine!(Ntsc525, ntsc, 30000 / 1001);
-engine!(Pal625, pal, 25 / 1);
+engine!(Ntsc525, ntsc, 30000 / 1001, ntsc_factory_with);
+engine!(Pal625, pal, 25 / 1, pal_factory_with);
 engine!(Ntsc525Rf8, ntsc_rf8, 30000 / 1001);
 engine!(Pal625Rf8, pal_rf8, 25 / 1);
 engine!(Ntsc525Rf16, ntsc_rf16, 30000 / 1001);
@@ -578,17 +770,48 @@ impl Playback for Rack {
     fn push_frame(&mut self, f: &Frame) {
         self.push(f)
     }
-    fn finish_input(&mut self) {
-        self.finish()
+    fn try_finish_input(&mut self) -> Result<()> {
+        self.try_finish().map_err(anyhow::Error::msg)
     }
     fn frames_ready(&self) -> i64 {
         self.ready()
     }
-    fn play(&mut self, max_frames: usize) -> Vec<Frame> {
-        self.process(max_frames)
+    fn try_play(&mut self, max_frames: usize) -> Result<Vec<Frame>> {
+        self.try_process(max_frames).map_err(anyhow::Error::msg)
     }
     fn set_automation(&mut self, schedule: Option<vhsphys_core::automation::AutomationSchedule>) {
         self.set_automation(schedule);
+    }
+}
+
+fn configure_rack_backend(rack: &mut Rack, backend: &ResolvedBackend) -> Result<bool> {
+    match backend {
+        ResolvedBackend::Cpu => {
+            rack.set_backend(ntsc::pipeline::ComputeBackend::Cpu);
+            Ok(false)
+        }
+        #[cfg(feature = "gpu")]
+        ResolvedBackend::Gpu { gpu, strict } => {
+            let accel_res = rack.set_playback_accel(
+                vhsphys_gpu::playback::GpuPlaybackAccel::ntsc_factory_with(std::sync::Arc::clone(gpu), gpu_camera_on_card()),
+                vhsphys_gpu::playback::GpuPlaybackAccel::pal_factory_with(std::sync::Arc::clone(gpu), gpu_camera_on_card()),
+            );
+            match accel_res {
+                Ok(()) => {
+                    rack.set_backend(if *strict {
+                        ntsc::pipeline::ComputeBackend::Gpu
+                    } else {
+                        ntsc::pipeline::ComputeBackend::Auto
+                    });
+                    Ok(true)
+                }
+                Err(e) if *strict => bail!("GPU playback setup failed: {e}"),
+                Err(_) => {
+                    rack.set_backend(ntsc::pipeline::ComputeBackend::Cpu);
+                    Ok(false)
+                }
+            }
+        }
     }
 }
 
@@ -886,6 +1109,11 @@ fn run_engine<E: Engine>(a: RunArgs, standard: TvStandard, rf_rate: RfRate, text
     if let Some(schedule) = &automation {
         E::attach_lanes(&mut stages, schedule);
     }
+    let backend = if a.bypass && a.backend != BackendArg::Gpu {
+        ResolvedBackend::Cpu
+    } else {
+        ResolvedBackend::resolve(a.backend)?
+    };
 
     let sizes = sizes(&a)?;
     let (fps_num, fps_den) = E::FPS;
@@ -916,17 +1144,21 @@ fn run_engine<E: Engine>(a: RunArgs, standard: TvStandard, rf_rate: RfRate, text
 
     let standard_note = if standard == TvStandard::Ntsc { String::new() } else { format!(" standard {}", standard.name()) };
     let rate_note = if rf_rate == RfRate::REFERENCE { String::new() } else { format!(" rf {}", rf_rate.name()) };
-    let banner = format!("preset '{}' seed {}{}{}", a.preset, a.seed, standard_note, rate_note);
     let format = PictureFormat::of::<E>();
-    let pipe = Pipe { a: &a, source: format, output: format, sizes, picture_frames, sound, audio, banner, sound_seek: None };
     if a.bypass {
+        let banner = format!("preset '{}' seed {}{}{}", a.preset, a.seed, standard_note, rate_note);
+        let pipe = Pipe { a: &a, source: format, output: format, sizes, picture_frames, sound, audio, banner, sound_seek: None };
         return pipe.run(None, &E::bypass);
     }
-    let pipe = pipe.start()?;
     let mut chain = E::chain(stages, start_frame);
     if automation.is_some() {
         chain.set_automation(automation);
     }
+    let gpu_active = E::configure_backend(&mut chain, &backend)?;
+    let backend_note = if gpu_active { backend.note() } else { String::new() };
+    let banner = format!("preset '{}' seed {}{}{}{}", a.preset, a.seed, standard_note, rate_note, backend_note);
+    let pipe = Pipe { a: &a, source: format, output: format, sizes, picture_frames, sound, audio, banner, sound_seek: None };
+    let pipe = pipe.start()?;
     pipe.render(Some(&mut chain), &E::bypass)
 }
 
@@ -953,6 +1185,7 @@ fn run_rack(a: RunArgs, plan: RackPlan) -> Result<()> {
         Some(path) => Some(vhsphys_core::automation::AutomationSchedule::from_file(path).map_err(|e| anyhow::anyhow!("loading automation file '{}': {e}", path.display()))?),
         None => None,
     };
+    let backend = ResolvedBackend::resolve(a.backend)?;
     let mut stage_params: Vec<StageParams> = plan.stages.iter().map(|s| s.params.clone()).collect();
     // the last generation's sound moves with the schedule's lanes, as its picture does; the rack gives its decks their own
     if let Some(schedule) = &automation {
@@ -967,6 +1200,7 @@ fn run_rack(a: RunArgs, plan: RackPlan) -> Result<()> {
     if automation.is_some() {
         rack.set_automation(automation);
     }
+    let gpu_active = configure_rack_backend(&mut rack, &backend)?;
     let output = PictureFormat::of_raster(rack.output_raster());
     if let Some(path) = &a.record {
         std::fs::write(path, serde_json::to_string_pretty(rack.record())?).with_context(|| format!("writing {}", path.display()))?;
@@ -997,7 +1231,8 @@ fn run_rack(a: RunArgs, plan: RackPlan) -> Result<()> {
     };
 
     eprint!("rack of {} generations:\n{}", stage_params.len(), rack.record().summary());
-    let banner = format!("preset '{}' seed {} {} -> {}", a.preset, a.seed, stage_params[0].raster().name(), rack.output_raster().name());
+    let backend_note = if gpu_active { backend.note() } else { String::new() };
+    let banner = format!("preset '{}' seed {} {} -> {}{}", a.preset, a.seed, stage_params[0].raster().name(), rack.output_raster().name(), backend_note);
     // copied sound is cut at the same instant as processed sound
     let sound_seek = Some(sound_start.to_f64());
     let pipe = Pipe { a: &a, source, output, sizes, picture_frames, sound, audio, banner, sound_seek };
@@ -1129,7 +1364,7 @@ impl RunningPipe<'_> {
                 for rgb in rx {
                     enc_in.write_all(&rgb)?;
                     count += 1;
-                    if count % 15 == 0 {
+                    if count.is_multiple_of(15) {
                         eprint!(
                             "\r  {} frames  {:.2} fps   ",
                             count,
@@ -1146,7 +1381,7 @@ impl RunningPipe<'_> {
                         Some(s) => {
                             s.push_frame(&frame);
                             while s.frames_ready() >= batch as i64 {
-                                for f in s.play(batch) {
+                                for f in s.try_play(batch)? {
                                     tx.send(f.rgb)
                                         .map_err(|_| anyhow!("encoder writer stopped"))?;
                                 }
@@ -1158,9 +1393,9 @@ impl RunningPipe<'_> {
                     }
                 }
                 if let Some(s) = session.as_mut() {
-                    s.finish_input();
+                    s.try_finish_input()?;
                     while s.frames_ready() > 0 {
-                        for f in s.play(batch) {
+                        for f in s.try_play(batch)? {
                             tx.send(f.rgb)
                                 .map_err(|_| anyhow!("encoder writer stopped"))?;
                         }
@@ -1184,6 +1419,8 @@ impl RunningPipe<'_> {
             t0.elapsed().as_secs_f64(),
             n_out as f64 / t0.elapsed().as_secs_f64()
         );
+        #[cfg(feature = "gpu")]
+        vhsphys_gpu::profile::report();
         if !st.success() {
             bail!("ffmpeg encoder failed");
         }
@@ -1352,7 +1589,7 @@ fn ask_generations() -> Result<u8> {
     }
 }
 
-fn wizard(input_opt: Option<PathBuf>, output_opt: Option<PathBuf>) -> Result<()> {
+fn wizard(input_opt: Option<PathBuf>, output_opt: Option<PathBuf>, backend: BackendArg) -> Result<()> {
     println!("=== vhsphys interactive wizard ===");
     println!("Press Enter at any prompt to accept the [default] value.\n");
 
@@ -1551,6 +1788,10 @@ fn wizard(input_opt: Option<PathBuf>, output_opt: Option<PathBuf>) -> Result<()>
         cmd_parts.push("--generations".to_string());
         cmd_parts.push(generations.to_string());
     }
+    if backend != BackendArg::default() {
+        cmd_parts.push("--backend".to_string());
+        cmd_parts.push(backend.as_str().to_string());
+    }
 
     let full_cmd = cmd_parts.iter().map(|part| shell_quote(part)).collect::<Vec<_>>().join(" ");
     println!("\n{}", "=".repeat(60));
@@ -1595,6 +1836,7 @@ fn wizard(input_opt: Option<PathBuf>, output_opt: Option<PathBuf>) -> Result<()>
             record: None,
             ffmpeg: "ffmpeg".to_string(),
             ffprobe: "ffprobe".to_string(),
+            backend,
         };
         run(run_args)?;
     } else {
@@ -1603,10 +1845,13 @@ fn wizard(input_opt: Option<PathBuf>, output_opt: Option<PathBuf>) -> Result<()>
     Ok(())
 }
 
-fn main() -> Result<()> {
-    match Cli::parse().cmd {
-        Cmd::Run(a) => run(a),
-        Cmd::Wizard { input, output } => wizard(input, output),
+fn dispatch(cli: Cli) -> Result<()> {
+    match cli.cmd {
+        Cmd::Run(mut a) => {
+            a.backend = cli.backend;
+            run(*a)
+        }
+        Cmd::Wizard { input, output } => wizard(input, output, cli.backend),
         Cmd::Presets => {
             println!("Condition presets (use with --preset):\n");
             let width = Condition::preset_names().iter().map(|n| n.len()).max().unwrap_or(0);
@@ -1633,7 +1878,15 @@ fn main() -> Result<()> {
                 (true, RfRate::X16) => show::<Pal625Rf16>(standard, rf_rate, &preset, seed, condition),
             }
         }
+        Cmd::Backend => {
+            print!("{}", backend_info_text());
+            Ok(())
+        }
     }
+}
+
+fn main() -> Result<()> {
+    dispatch(Cli::parse())
 }
 
 #[cfg(test)]
@@ -1915,7 +2168,7 @@ mod tests {
         ])
         .unwrap();
         let Cmd::Run(a) = cli.cmd else { panic!("expected Run command") };
-        let err = run_engine::<Ntsc525>(a, TvStandard::Ntsc, RfRate::REFERENCE, "", "").unwrap_err().to_string();
+        let err = run_engine::<Ntsc525>(*a, TvStandard::Ntsc, RfRate::REFERENCE, "", "").unwrap_err().to_string();
         assert!(err.starts_with("loading automation file '/nonexistent/automation.json'"), "{err}");
     }
 
@@ -1929,8 +2182,7 @@ mod tests {
         let mut args = vec!["vhsphys", "run", "in.mp4", "out.mp4", "--ffmpeg", "/nonexistent/ffmpeg", "--ffprobe", "/nonexistent/ffprobe", "--config", path.to_str().unwrap()];
         args.extend_from_slice(extra);
         let cli = Cli::try_parse_from(args).unwrap();
-        let Cmd::Run(a) = cli.cmd else { panic!("expected Run command") };
-        let err = run(a).unwrap_err().to_string();
+        let err = dispatch(cli).unwrap_err().to_string();
         let _ = std::fs::remove_file(&path);
         err
     }
@@ -2054,5 +2306,168 @@ mod tests {
             assert_eq!(parse_generations(bad), None, "{bad:?}");
         }
         assert_eq!(parse_iris_stops(WIZARD_IRIS_STOPS), Some(2.0));
+    }
+
+    #[test]
+    fn backend_flag_parses_and_appears_in_help() {
+        use clap::CommandFactory;
+
+        let default_cli = Cli::try_parse_from(["vhsphys", "run", "in.mp4", "out.mp4"]).unwrap();
+        assert_eq!(default_cli.backend, BackendArg::Cpu);
+
+        let after_cmd = Cli::try_parse_from(["vhsphys", "run", "in.mp4", "out.mp4", "--backend", "gpu"]).unwrap();
+        assert_eq!(after_cmd.backend, BackendArg::Gpu);
+
+        let before_cmd = Cli::try_parse_from(["vhsphys", "--backend", "cpu", "run", "in.mp4", "out.mp4"]).unwrap();
+        assert_eq!(before_cmd.backend, BackendArg::Cpu);
+
+        let mut top_help = Vec::new();
+        Cli::command().write_help(&mut top_help).unwrap();
+        let top_help = String::from_utf8(top_help).unwrap();
+        assert!(top_help.contains("--backend"), "{top_help}");
+
+        let mut cmd = Cli::command();
+        cmd.build();
+        let run_cmd = cmd.find_subcommand_mut("run").unwrap();
+        let mut run_help = Vec::new();
+        run_cmd.write_help(&mut run_help).unwrap();
+        let run_help = String::from_utf8(run_help).unwrap();
+        assert!(run_help.contains("--backend"), "{run_help}");
+    }
+
+    #[test]
+    fn cpu_backend_resolves_for_both_engines() {
+        let backend = ResolvedBackend::resolve(BackendArg::Cpu).unwrap();
+        let stages = Ntsc525::generations("worn", "", 1, 2, "").unwrap();
+        let mut chain = Ntsc525::chain(stages, 0);
+        assert!(!Ntsc525::configure_backend(&mut chain, &backend).unwrap());
+        assert!(chain.stages().iter().all(|s| s.backend == ntsc::pipeline::ComputeBackend::Cpu && !s.has_playback_accel()));
+
+        let stages = Pal625::generations("worn", "standard = \"pal\"\n", 1, 1, "").unwrap();
+        let mut chain = Pal625::chain(stages, 0);
+        assert!(!Pal625::configure_backend(&mut chain, &backend).unwrap());
+        assert!(chain.stages().iter().all(|s| s.backend == pal::pipeline::ComputeBackend::Cpu && !s.has_playback_accel()));
+    }
+
+    #[test]
+    fn rack_supports_cpu_and_gpu_backends() {
+        let rack_cfg = format!("{TWO_RASTERS}{CONVERTER}");
+        let err_cpu = rack_run_error(&rack_cfg, &["--backend", "cpu"]);
+        assert!(err_cpu.contains("ffprobe"), "{err_cpu}");
+
+        let cpu_backend = ResolvedBackend::resolve(BackendArg::Cpu).unwrap();
+        let plan = RackPlan::from_config("worn", &rack_cfg, 1, "").unwrap().unwrap();
+        let mut rack = Rack::new(plan.clone(), vhsphys_core::signal::Rational::ZERO).unwrap();
+        assert!(!configure_rack_backend(&mut rack, &cpu_backend).unwrap());
+
+        #[cfg(not(feature = "gpu"))]
+        {
+            let err_gpu = rack_run_error(&rack_cfg, &["--backend", "gpu"]);
+            assert!(err_gpu.contains("--backend gpu"), "{err_gpu}");
+        }
+
+        #[cfg(feature = "gpu")]
+        {
+            match ResolvedBackend::resolve(BackendArg::Gpu) {
+                Ok(gpu_backend) => {
+                    let err_gpu = rack_run_error(&rack_cfg, &["--backend", "gpu"]);
+                    assert!(err_gpu.contains("ffprobe"), "{err_gpu}");
+
+                    let mut gpu_rack = Rack::new(plan.clone(), vhsphys_core::signal::Rational::ZERO).unwrap();
+                    assert!(configure_rack_backend(&mut gpu_rack, &gpu_backend).unwrap());
+
+                    let auto_backend = ResolvedBackend::resolve(BackendArg::Auto).unwrap();
+                    let mut auto_rack = Rack::new(plan, vhsphys_core::signal::Rational::ZERO).unwrap();
+                    assert!(configure_rack_backend(&mut auto_rack, &auto_backend).unwrap());
+                }
+                Err(_) => {
+                    let err_gpu = rack_run_error(&rack_cfg, &["--backend", "gpu"]);
+                    assert!(err_gpu.contains("--backend gpu"), "{err_gpu}");
+                }
+            }
+        }
+    }
+
+    #[cfg(not(feature = "gpu"))]
+    #[test]
+    fn requesting_gpu_without_gpu_feature_fails_before_probing() {
+        assert!(matches!(ResolvedBackend::resolve(BackendArg::Auto).unwrap(), ResolvedBackend::Cpu));
+        let cli = Cli::try_parse_from([
+            "vhsphys",
+            "run",
+            "in.mp4",
+            "out.mp4",
+            "--backend",
+            "gpu",
+            "--ffmpeg",
+            "/nonexistent/ffmpeg",
+            "--ffprobe",
+            "/nonexistent/ffprobe",
+        ])
+        .unwrap();
+        let err = dispatch(cli).unwrap_err().to_string();
+        assert!(err.contains("--backend gpu") && err.contains("gpu"), "{err}");
+    }
+
+    #[cfg(feature = "gpu")]
+    #[test]
+    fn gpu_feature_attaches_playback_accel_when_adapter_exists() {
+        let Ok(backend) = ResolvedBackend::resolve(BackendArg::Gpu) else {
+            // Without a hardware/software adapter, --backend gpu must return a clean error.
+            let cli = Cli::try_parse_from([
+                "vhsphys",
+                "run",
+                "in.mp4",
+                "out.mp4",
+                "--backend",
+                "gpu",
+                "--ffmpeg",
+                "/nonexistent/ffmpeg",
+                "--ffprobe",
+                "/nonexistent/ffprobe",
+            ])
+            .unwrap();
+            let err = dispatch(cli).unwrap_err().to_string();
+            assert!(err.contains("--backend gpu"), "{err}");
+            return;
+        };
+
+        let stages = Ntsc525::generations("worn", "", 1, 2, "").unwrap();
+        let mut chain = Ntsc525::chain(stages, 0);
+        assert!(Ntsc525::configure_backend(&mut chain, &backend).unwrap());
+        assert!(chain.stages().iter().all(|s| s.backend == ntsc::pipeline::ComputeBackend::Gpu && s.has_playback_accel()));
+
+        let stages = Pal625::generations("worn", "standard = \"pal\"\n", 1, 2, "").unwrap();
+        let mut chain = Pal625::chain(stages, 0);
+        assert!(Pal625::configure_backend(&mut chain, &backend).unwrap());
+        assert!(chain.stages().iter().all(|s| s.backend == pal::pipeline::ComputeBackend::Gpu && s.has_playback_accel()));
+
+        let auto_backend = ResolvedBackend::resolve(BackendArg::Auto).unwrap();
+        let stages = Ntsc525::generations("worn", "", 1, 1, "").unwrap();
+        let mut chain = Ntsc525::chain(stages, 0);
+        assert!(Ntsc525::configure_backend(&mut chain, &auto_backend).unwrap());
+        assert!(chain.stages()[0].backend == ntsc::pipeline::ComputeBackend::Auto && chain.stages()[0].has_playback_accel());
+    }
+
+    #[test]
+    fn backend_subcommand_parses_and_reports_capabilities() {
+        let cli = Cli::try_parse_from(["vhsphys", "backend"]).unwrap();
+        assert!(matches!(cli.cmd, Cmd::Backend));
+        let text = backend_info_text();
+        assert!(text.contains("gpu_compiled:"));
+        assert!(text.contains("gpu_available:"));
+        assert!(text.contains("precision:"));
+        #[cfg(feature = "gpu")]
+        {
+            assert!(text.contains("gpu_compiled: yes"), "{text}");
+            if text.contains("gpu_available: yes") {
+                assert!(text.contains("adapter:") && text.contains("shader_f64:"), "{text}");
+            }
+        }
+        #[cfg(not(feature = "gpu"))]
+        {
+            assert!(text.contains("gpu_compiled: no"), "{text}");
+            assert!(text.contains("gpu_available: no"), "{text}");
+        }
     }
 }

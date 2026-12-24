@@ -74,6 +74,9 @@ LOG_CHARS = 4000  # how much of a process's stderr JobState.log keeps
 SIGNALS = ("svideo", "notch", "comb1h", "comb2h")
 # What happens to the sound: simulated by the same tape and deck, left alone, or removed.
 AUDIO_MODES = ("process", "copy", "none")
+# Which compute backend runs the tape-playback simulation (`--backend`).
+BACKENDS = ("auto", "cpu", "gpu")
+DEFAULT_BACKEND = "cpu"
 MAX_GENERATIONS = 8
 
 
@@ -285,6 +288,32 @@ class RunRequest:
     size: tuple[int, int] | None = None  # output (width, height); None keeps the input size
     crf: int = 18
     threads: int | None = None
+    backend: str = DEFAULT_BACKEND
+
+
+@dataclass(frozen=True)
+class BackendInfo:
+    """Detected CPU/GPU compute backend capability from the CLI."""
+
+    gpu_compiled: bool
+    gpu_available: bool
+    adapter: str = ""
+    driver_backend: str = ""
+    device_type: str = ""
+    shader_f64: bool | None = None
+    precision: str = "CPU only"
+    detail: str = ""
+
+    @property
+    def summary(self) -> str:
+        """One-line description of the detected GPU adapter and precision mode."""
+        if not self.gpu_compiled:
+            return "CPU only (built without GPU compute support)"
+        if not self.gpu_available:
+            return "CPU only (no compatible GPU adapter found)"
+        mode = "FP64 (SHADER_F64)" if self.shader_f64 else "portable f32/df32"
+        driver = f", {self.driver_backend}" if self.driver_backend else ""
+        return f"GPU: {self.adapter}{driver} [{mode}]"
 
 
 @dataclass(frozen=True)

@@ -195,7 +195,7 @@ def _run_window(args: argparse.Namespace, binary: str, ffmpeg: str, ffprobe: str
     limit.setInterval(SCREENSHOT_TIMEOUT_MS)
 
     def check() -> None:
-        if window.preview.image() is not None or not window.source_pending:
+        if not window.backend_pending and (window.preview.image() is not None or not window.source_pending):
             loop.quit()
 
     ticker.timeout.connect(check)

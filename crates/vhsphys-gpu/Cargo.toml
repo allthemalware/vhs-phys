@@ -1,0 +1,14 @@
+[package]
+name = "vhsphys-gpu"
+version = "0.1.0"
+edition = "2021"
+description = "GPU compute kernels for vhsphys-core"
+
+[dependencies]
+wgpu = "30"
+bytemuck = { version = "1", features = ["derive"] }
+pollster = "0.4"
+vhsphys-core = { path = "../vhsphys-core" }
+
+[dev-dependencies]
+rand = "0.9"

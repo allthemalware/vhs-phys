@@ -9,8 +9,13 @@ description = "Standalone command line front end for the VHS physical model"
 name = "vhsphys"
 path = "src/main.rs"
 
+[features]
+default = []
+gpu = ["dep:vhsphys-gpu"]
+
 [dependencies]
 vhsphys-core = { path = "../vhsphys-core" }
+vhsphys-gpu = { path = "../vhsphys-gpu", optional = true }
 clap = { version = "4", features = ["derive"] }
 anyhow = "1"
 rayon = "1"
