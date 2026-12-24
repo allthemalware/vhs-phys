@@ -149,6 +149,9 @@ def test_window_probes_backend_async_and_populates_about_and_tooltips(app, windo
     badge = child(window, QLabel, "backendStatusLabel")
     status = child(window, QLabel, "statusLabel")
     assert info.summary in status.text()
+    # The CPU is the default; Auto shows what the probe found.
+    combo.setCurrentIndex(combo.findData("auto"))
+    app.processEvents()
     if info.gpu_available:
         expected_badge = "SHADER_F64" if info.shader_f64 else "portable f32"
         assert expected_badge in badge.text()

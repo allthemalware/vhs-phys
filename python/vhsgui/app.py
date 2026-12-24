@@ -1605,6 +1605,9 @@ class MainWindow(QMainWindow):
         self.backend_combo.setObjectName("backendCombo")
         for text, value in zip(BACKEND_LABELS, BACKENDS, strict=True):
             self.backend_combo.addItem(text, value)
+        # Start on the CPU, the default, not on the first entry; before the signal is connected,
+        # as the status label it updates does not exist yet.
+        self.backend_combo.setCurrentIndex(self.backend_combo.findData(DEFAULT_BACKEND))
         self.backend_combo.currentIndexChanged.connect(lambda _idx: self._update_backend_ui())
         self.backend_status_label = QLabel("Probing...")
         self.backend_status_label.setObjectName("backendStatusLabel")
